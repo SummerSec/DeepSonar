@@ -1015,6 +1015,26 @@ async function reportProvisionFailure(input: ProvisionInput, diagnostic: Provisi
 
 class OpenSandboxSecurityError extends Error {}
 
+/** 未交付的句柄不进会话表。存在属主接口时，只有它能确认回收。 */
+async function discardSession(client: OpenSandboxClient, session: OpenSandboxSession, id = session.id): Promise<boolean> {
+  const validId = validSandboxId(id);
+  let confirmed = false;
+  try {
+    if (validId && session.id === id) {
+      await session.kill();
+      confirmed = true;
+    }
+  } catch { /* 由属主销毁回执确认最终结果。 */ }
+  try { await session.close(); } catch { /* 连接关闭结果不能证明容器是否仍存在。 */ }
+  if (validId && client.destroy) {
+    try {
+      await client.destroy(id);
+      confirmed = true;
+    } catch { confirmed = false; }
+  }
+  return confirmed;
+}
+
 /** 只处理本次创建或独占移交的句柄，先记诊断，再定向回收。 */
 export async function admitOpenSandboxSession(
   client: OpenSandboxClient, session: OpenSandboxSession, input: ProvisionInput, backend: SecurityBackend,
@@ -1028,24 +1048,9 @@ export async function admitOpenSandboxSession(
   warm?.onReject?.();
   const error = new OpenSandboxSecurityError(`OPENSANDBOX_SECURITY_REJECTED: ${backend} ${reason}`);
   await reportProvisionFailure(input, describeProvisionFailure(error, "runtime_contract", true, input.signal?.aborted === true));
-  const validId = validSandboxId(id);
-  let confirmed = false;
-  try {
-    if (validId) {
-      await session.kill();
-      confirmed = true;
-    }
-  } catch { /* 由属主销毁回执确认最终结果。 */ }
-  try { await session.close(); } catch { /* 连接关闭结果不能证明容器是否仍存在。 */ }
-  if (validId && client.destroy) {
-    try {
-      await client.destroy(id);
-      confirmed = true;
-    } catch { confirmed = false; }
-  }
-  if (!confirmed) {
+  if (!await discardSession(client, session, id)) {
     error.message += "; cleanup_failed";
-    warm?.onCleanupFailure?.(validId ? id : "invalid", error);
+    warm?.onCleanupFailure?.(validSandboxId(id) ? id : "invalid", error);
   }
   throw error;
 }
@@ -1070,47 +1075,46 @@ export class OpenSandboxRunner implements SandboxRunner {
     if (snapshotMounts.length > 0 && kubernetes) {
       throw new RuntimeImageContractError("workspace_snapshot_runtime_unsupported: 只读工作区快照仅支持 local-docker 模式");
     }
-    if (input.sharedAssetsMount && !kubernetes) {
-      const inspect = this.options.inspectSharedAssetsVolume ?? inspectPreparedSharedAssetsVolume;
-      await inspect(
-        input.sharedAssetsMount.volumeName,
-        input.jobId,
-        input.sharedAssetsMount.generation,
-        input.sharedAssetsMount.casScopeHash,
-      );
-    }
     const key = `${input.jobId}:${input.attemptId}`;
-    const resolvedInput: ProvisionInput = {
-      ...input,
-      kubernetesResources: kubernetes,
-    };
+    const controller = new AbortController();
+    const signal = input.signal ? AbortSignal.any([input.signal, controller.signal]) : controller.signal;
+    const resolvedInput: ProvisionInput = { ...input, signal, kubernetesResources: kubernetes };
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    const cancel = () => { controller.abort(); return finished; };
+    this.provisioning.set(key, cancel);
     let created: Promise<OpenSandboxSession> | undefined;
     let session: OpenSandboxSession | undefined;
-    let warmSessionIdForHandoff: string | undefined;
+    let warmSession: OpenSandboxSession | undefined;
+    let handoff: "confirmed" | "unconfirmed" = "confirmed";
     let stage: ProvisionFailureDiagnostic["stage"] = "create";
-    let cancelled = false;
-    let cleanup: Promise<void> | undefined;
-    const discard = (owned: OpenSandboxSession) => cleanup ??= this.destroyResource({
-      resourceId: owned.id, jobId: input.jobId, attemptId: input.attemptId,
-    }).catch(err => warnSwallowedError("opensandbox", "cleanup_failed_provision_session", err, {
-      jobId: input.jobId, attemptId: input.attemptId,
-    }));
-    // 整次准备只有一个取消入口。核验前不暴露创建句柄，已登记的会话只清理一次。
-    this.provisioning.set(key, async () => {
-      cancelled = true;
-      if (session && this.sessions.get(session.id) === session) await discard(session);
-    });
+    let lateCleanup: Promise<void> | undefined;
+    const discard = async (owned: OpenSandboxSession) => {
+      if (await discardSession(this.client, owned)) return;
+      if (warmSession) {
+        handoff = "unconfirmed";
+        return;
+      }
+      warnSwallowedError("opensandbox", "cleanup_failed_provision_session", new Error("cleanup_failed"), {
+        jobId: input.jobId, attemptId: input.attemptId,
+      });
+    };
     try {
-      let warmSession: OpenSandboxSession | undefined;
+      if (input.sharedAssetsMount && !kubernetes) {
+        const inspect = this.options.inspectSharedAssetsVolume ?? inspectPreparedSharedAssetsVolume;
+        await inspect(
+          input.sharedAssetsMount.volumeName,
+          input.jobId,
+          input.sharedAssetsMount.generation,
+          input.sharedAssetsMount.casScopeHash,
+        );
+      }
       if (this.options.warmPool) {
         warmSession = await this.options.warmPool.acquire(resolvedInput, { refillOnMiss: false });
       }
       if (warmSession) {
-        warmSessionIdForHandoff = warmSession.id;
         session = warmSession;
-        // 在 signal?.aborted 与 rebindLease 之前即登记会话，确保任何失败路径都能直接 kill 活容器。
-        this.sessions.set(warmSession.id, warmSession);
-        if (cancelled || input.signal?.aborted) throw new Error("provision 已取消");
+        if (signal.aborted) throw new Error("provision 已取消");
         input.onExternalCreateStart?.();
         if (this.client.rebindLease) {
           await this.client.rebindLease({
@@ -1125,14 +1129,14 @@ export class OpenSandboxRunner implements SandboxRunner {
       } else {
         const createInput = mapOpenSandboxCreateInput(resolvedInput);
         const createCold = async (): Promise<OpenSandboxSession> => {
-          if (cancelled || input.signal?.aborted) throw new Error("provision 已取消");
+          if (signal.aborted) throw new Error("provision 已取消");
           if (this.client.managesOutboundCreateFence === true) {
             createInput.onBeforeOutboundCreate = input.onExternalCreateStart;
           } else {
             input.onExternalCreateStart?.();
           }
           created = this.client.create(createInput);
-          return await awaitProvisionSession(created, input.signal);
+          return await awaitProvisionSession(created, signal);
         };
         const poolStats = this.options.warmPool?.stats();
         const maxEvictions = poolStats ? Math.min(16, Math.max(1, poolStats.idleCount + poolStats.inflightRefills)) : 0;
@@ -1145,7 +1149,7 @@ export class OpenSandboxRunner implements SandboxRunner {
             if (
               this.options.warmPool
               && evictions < maxEvictions
-              && !cancelled && !input.signal?.aborted
+              && !signal.aborted
               && isWorkerPlaneNoCapacityError(createError)
               && await this.options.warmPool.evictOldestIdle(createInput)
             ) {
@@ -1156,9 +1160,8 @@ export class OpenSandboxRunner implements SandboxRunner {
           }
         }
         await admitOpenSandboxSession(this.client, session, resolvedInput, backend);
-        this.sessions.set(session.id, session);
       }
-      if (cancelled || input.signal?.aborted) throw new Error("provision 已取消");
+      if (signal.aborted) throw new Error("provision 已取消");
       // 冷创建拿到业务槽位后才补池，避免异步换桶与本次创建争用同一租约。
       if (!warmSession) void this.options.warmPool?.warm(resolvedInput);
       const live = session;
@@ -1278,7 +1281,7 @@ export class OpenSandboxRunner implements SandboxRunner {
             sandboxId: live.id,
             upstreamUrl: input.gatewayUpstreamUrl!,
             image: input.image,
-            signal: input.signal,
+            signal,
           }),
           injectHosts: kubernetes
             ? undefined
@@ -1329,30 +1332,27 @@ export class OpenSandboxRunner implements SandboxRunner {
           }
         }
       }
-      if (cancelled || input.signal?.aborted) throw new Error("provision 已取消");
+      if (signal.aborted) throw new Error("provision 已取消");
       live.onDelivered?.();
+      this.sessions.set(live.id, live);
       return { sandboxId: live.id };
     } catch (error) {
       // 权限拒绝已按创建句柄清理，不得再扫描同标签资源。
       if (error instanceof OpenSandboxSecurityError) throw error;
-      const diagnostic = describeProvisionFailure(error, stage, Boolean(session), cancelled || input.signal?.aborted === true);
+      const diagnostic = describeProvisionFailure(error, stage, Boolean(session), signal.aborted);
       await reportProvisionFailure(input, diagnostic);
       if (session) await discard(session);
-      const cleanedLeftovers = session || diagnostic.cancelled
+      // 外部中止可先向调用方报错，但取消句柄必须等迟到的创建及定向回收一起结束。
+      if (created && !session && diagnostic.cancelled) lateCleanup = created.then(discard, () => {});
+      const cleanedLeftovers = session || !created || diagnostic.cancelled
         ? 0 : await this.destroyByLabels(input.jobId, input.attemptId).catch(() => -1);
-      // 先把迟到句柄的清理接上，保证它不依赖下面那条纯诊断查询（评审 r3）。
-      if (created) {
-        void created.then(async (late) => {
-          if (late.id === session?.id) return;
-          await this.destroyResource({ resourceId: late.id, jobId: input.jobId, attemptId: input.attemptId }).catch((err) => warnSwallowedError("opensandbox", "cleanup_late_provision_session", err, { jobId: input.jobId, attemptId: input.attemptId }));
-        }).catch(() => { /* best-effort: primary create rejection is already handled above */ });
-      }
       // #1309：只有在 create 阶段明确收到 5xx、未观察到 session、未被取消、无传输中断/超时信号，
       // 且通过宿主侧权威 verifyAbsent 实查确认零残留沙箱时，才向宿主上报 host_verified_absent。
       // 绝不凭错误文本、本地无句柄或部分列表推断无残留。
       if (
         input.onHostVerifiedAbsent
         && this.client.verifyAbsent
+        && created
         && stage === "create"
         && !session
         && !diagnostic.cancelled
@@ -1379,10 +1379,16 @@ export class OpenSandboxRunner implements SandboxRunner {
       }
       throw error;
     } finally {
-      if (warmSessionIdForHandoff !== undefined) {
-        this.options.warmPool?.completeHandoff(warmSessionIdForHandoff);
+      const complete = () => {
+        if (this.provisioning.get(key) === cancel) this.provisioning.delete(key);
+        finish();
+      };
+      try {
+        if (warmSession) this.options.warmPool?.completeHandoff(warmSession.id, handoff);
+      } finally {
+        if (lateCleanup) void lateCleanup.then(complete, complete);
+        else complete();
       }
-      this.provisioning.delete(key);
     }
   }
 

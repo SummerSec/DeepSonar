@@ -120,7 +120,7 @@ test("#2069 取消信号随宿主核验传递，取消时不交付或执行来�
     throw new Error("private-data");
   };
   await assert.rejects(new OpenSandboxRunner(client).provision({ ...securityInput, signal: abort.signal }), /OPENSANDBOX_SECURITY_REJECTED/);
-  assert.equal(received, abort.signal);
+  assert.equal(received?.aborted, true);
   assert.deepEqual(client.session.commands, []);
   assert.equal(client.listed, 0);
 });
@@ -213,22 +213,47 @@ test("#2069 Docker 实际权限越界或缺证即拒绝，只销毁本次会话�
   }
 });
 
-test("#2069 冷创建尚未返回时并发取消，拒绝回执只触发一次定向清理", async () => {
-  const client = fakeClient();
+function gate() {
+  let enter!: () => void;
   let release!: () => void;
-  const created = new Promise<void>(resolve => { release = resolve; });
-  client.create = async () => { await created; return client.session; };
-  client.session.inspectSecurity = async () => undefined;
-  const destroyed: string[] = [];
-  client.destroy = async id => { destroyed.push(id); };
-  const runner = new OpenSandboxRunner(client);
-  const provisioning = runner.provision(securityInput);
-  const cancellation = runner.cancelProvision(securityInput);
-  release();
-  await Promise.all([cancellation, assert.rejects(provisioning, /SECURITY_REJECTED/)]);
-  assert.deepEqual(destroyed, [client.session.id]);
-  assert.equal(client.listed, 0);
-});
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  return { entered, release, wait: () => { enter(); return held; } };
+}
+
+for (const external of [false, true]) {
+  test(`#2069 ${external ? "外部中止后" : "主动"}取消等待冷创建与迟到句柄清理`, async () => {
+    const client = fakeClient();
+    const create = gate();
+    const destroy = gate();
+    const abort = external ? new AbortController() : undefined;
+    const calls: string[] = [];
+    client.create = async input => { client.created.push(input); await create.wait(); return client.session; };
+    client.session.inspectSecurity = async () => undefined;
+    client.session.kill = async () => { calls.push("kill"); };
+    client.session.close = async () => { calls.push("close"); };
+    client.destroy = async id => { calls.push(id); await destroy.wait(); };
+    const runner = new OpenSandboxRunner(client);
+    const rejected = assert.rejects(runner.provision({ ...securityInput, signal: abort?.signal }),
+      external ? /取消/ : /取消|SECURITY_REJECTED/);
+    await create.entered;
+    abort?.abort();
+    if (external) await rejected;
+    let done = false;
+    const cancellation = runner.cancelProvision(securityInput).then(() => { done = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(done, false, "创建返回前不能完成取消");
+    assert.equal(client.created[0]?.signal?.aborted, true);
+    create.release();
+    await destroy.entered;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(done, false, "迟到句柄仍在清理");
+    destroy.release();
+    await Promise.all([cancellation, rejected]);
+    assert.deepEqual(calls, ["kill", "close", client.session.id]);
+    assert.equal(client.listed, 0);
+  });
+}
 
 test("#2069 预热未命中返回前取消，不转冷创建也不按标签扫描", async () => {
   const client = fakeClient();
@@ -244,27 +269,40 @@ test("#2069 预热未命中返回前取消，不转冷创建也不按标签扫�
   }
 });
 
-test("#2069 安全核验途中并发取消不按标签删除，属主确认销毁优先于断连", async () => {
-  const client = fakeClient();
-  let started!: () => void;
-  let finish!: () => void;
-  const probing = new Promise<void>(resolve => { started = resolve; });
-  const receipt = new Promise<void>(resolve => { finish = resolve; });
-  client.session.inspectSecurity = () => { started(); return receipt; };
-  const cleanup: string[] = [];
-  client.session.kill = async () => { throw new Error("gone"); };
-  client.session.close = async () => { throw new Error("closed"); };
-  client.destroy = async id => { cleanup.push(id); };
-  const runner = new OpenSandboxRunner(client);
-  const provision = runner.provision(securityInput);
-  await probing;
-  const cancelled = runner.cancelProvision(securityInput);
-  finish();
-  await assert.rejects(provision, { message: "OPENSANDBOX_SECURITY_REJECTED: docker inspect" });
-  await cancelled;
-  assert.deepEqual(cleanup, [client.session.id]);
-  assert.equal(client.listed, 0);
-});
+for (const warm of [false, true]) {
+  test(`#2069 ${warm ? "预热移交" : "冷建"}取消等待核验、终止和属主回收，只清理一次`, async t => {
+    const client = fakeClient();
+    const pool = warm ? new CleanSandboxPool(client, { maxSizePerBucket: 1, sweepIntervalMs: 0 }) : undefined;
+    if (pool) {
+      t.after(() => pool.close());
+      assert.equal(await pool.warm(securityInput), 1);
+    }
+    const inspect = gate(), kill = gate(), destroy = gate();
+    let received: AbortSignal | undefined;
+    client.session.inspectSecurity = (_backend, signal) => { received = signal; return inspect.wait(); };
+    const cleanup: string[] = [];
+    client.session.kill = async () => { cleanup.push("kill"); await kill.wait(); throw new Error("gone"); };
+    client.session.close = async () => { cleanup.push("close"); throw new Error("closed"); };
+    client.destroy = async id => { cleanup.push(id); await destroy.wait(); };
+    const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+    const rejected = assert.rejects(runner.provision(securityInput), { message: "OPENSANDBOX_SECURITY_REJECTED: docker inspect" });
+    await inspect.entered;
+    let returned = 0;
+    const cancellations = [1, 2].map(() => runner.cancelProvision(securityInput).then(() => { returned++; }));
+    for (const step of [inspect, kill, destroy]) {
+      await step.entered;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(returned, 0, `取消提前返回，清理进度：${cleanup.join(",")}`);
+      assert.equal(received?.aborted, true);
+      assert.equal(runner.hostOf({ sandboxId: client.session.id }), undefined);
+      step.release();
+    }
+    await Promise.all([...cancellations, rejected]);
+    assert.deepEqual(cleanup, ["kill", "close", client.session.id]);
+    assert.deepEqual(client.session.commands, []);
+    assert.equal(client.listed, 0);
+  });
+}
 
 test("#2069 Podman 名称与默认受限 SELinux 类型不改变最小权限要求", async () => {
   const client = fakeClient();

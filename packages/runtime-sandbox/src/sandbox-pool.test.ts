@@ -330,9 +330,9 @@ test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租
     assert.deepEqual(pool.listProtectedLeaseHandles().inflightAttemptIds, []);
     assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, ["warm-sbx-1"]);
 
-    // 模拟移交期间 rebindLease 报 WORKER_PLANE_LEASE_MISSING 且 client.destroy 报 OWNER_UNKNOWN：
-    // OpenSandboxRunner 必须已将 warmSession 写入 sessions 缓存并直接调用 kill()，绝不泄漏活容器。
+    // 改绑失败且属主未确认回收，即使本地 kill 成功也必须保留租约保护。
     let killed = 0;
+    const unconfirmed: string[] = [];
     const origRun = client.create;
     void origRun;
     let releaseRebind!: (err: Error) => void;
@@ -357,7 +357,9 @@ test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租
         await new Promise<void>((_resolve, reject) => { releaseRebind = reject; });
       },
     };
-    const handoffPool = new CleanSandboxPool(handoffClient, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+    const handoffPool = new CleanSandboxPool(handoffClient, {
+      maxSizePerBucket: 1, sweepIntervalMs: 0, onCleanupFailure: id => unconfirmed.push(id),
+    });
     const runner = new OpenSandboxRunner(handoffClient, undefined, { warmPool: handoffPool });
     try {
       await handoffPool.warm(baseInput(), 1);
@@ -371,10 +373,8 @@ test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租
       releaseRebind(new Error("WORKER_PLANE_LEASE_MISSING"));
       await assert.rejects(provisionPromise, /WORKER_PLANE_LEASE_MISSING/);
       assert.equal(killed, 1, "rebindLease 失败即使 client.destroy 缺租约报错，也必须通过 sessions.kill() 终止容器");
-      assert.ok(
-        !handoffPool.listProtectedLeaseHandles().sandboxIds.includes(id),
-        "失败销毁结束后必须释放移交保护标记",
-      );
+      assert.deepEqual(unconfirmed, [id]);
+      assert.ok(handoffPool.listProtectedLeaseHandles().sandboxIds.includes(id));
     } finally {
       await runner.close();
     }
@@ -386,6 +386,8 @@ test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租
 test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 按确认归属回收，属主不明时不跨宿主重连", async () => {
   let killed = 0;
   let releaseRebind!: () => void;
+  let startRebind!: () => void;
+  const rebinding = new Promise<void>(resolve => { startRebind = resolve; });
   const warmSession: OpenSandboxSession = {
     id: "warm-cancel-1",
     async inspectSecurity() { return dockerSecurity(this.id); },
@@ -402,19 +404,23 @@ test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 按
     async connect() { return undefined; },
     async list() { return []; },
     async destroy() {},
-    async rebindLease() { await new Promise<void>((resolve) => { releaseRebind = resolve; }); },
+    async rebindLease() { startRebind(); await new Promise<void>((resolve) => { releaseRebind = resolve; }); },
   };
   const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
   const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
   try {
     await pool.warm(baseInput(), 1);
     const req = baseInput();
-    const prov = runner.provision(req);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    await runner.cancelProvision({ jobId: req.jobId, attemptId: req.attemptId });
-    assert.ok(killed >= 1, "cancelProvision 必须能终止预热移交在途容器");
+    const rejected = assert.rejects(runner.provision(req), /取消/);
+    await rebinding;
+    let returned = false;
+    const cancel = runner.cancelProvision(req).then(() => { returned = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(returned, false, "租约改绑尚未结束");
+    assert.equal(killed, 0, "不能在改绑期间销毁");
     releaseRebind();
-    await prov.catch(() => {});
+    await Promise.all([cancel, rejected]);
+    assert.equal(killed, 1);
   } finally {
     await runner.close();
   }

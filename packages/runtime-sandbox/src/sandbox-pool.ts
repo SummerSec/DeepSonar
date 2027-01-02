@@ -330,19 +330,24 @@ export class CleanSandboxPool {
    * - sandboxIds：空闲桶容器 + 移交/销毁在途容器 + 未确认回收的容器；
    * - inflightAttemptIds：补池创建与落桶前在途 reservation / 刚 finalize 租约。
    */
-  listProtectedLeaseHandles(): WarmPoolLeaseProtection {
+  listProtectedLeaseHandles(scope: "all" | "active" = "all"): WarmPoolLeaseProtection {
     const sandboxIds = new Set<string>(this.listIdleSandboxIds());
     for (const id of this.handingOffIds) sandboxIds.add(id);
-    for (const id of this.unconfirmedIds) sandboxIds.add(id);
+    if (scope === "all") for (const id of this.unconfirmedIds) sandboxIds.add(id);
     return {
       sandboxIds: [...sandboxIds],
       inflightAttemptIds: [...this.inflightAttemptIds],
     };
   }
 
-  /** 在移交完成（rebindLease 成功或失败销毁结束）后释放移交保护标记。 */
-  completeHandoff(sandboxId: string): void {
+  confirmRemoval(id: string): void {
+    this.unconfirmedIds.delete(id);
+  }
+
+  /** 结束移交。未确认回收的句柄仍受保护，但可由属主对账。 */
+  completeHandoff(sandboxId: string, cleanup: "confirmed" | "unconfirmed" = "confirmed"): void {
     this.handingOffIds.delete(sandboxId);
+    if (cleanup === "unconfirmed") this.onCleanupFailure?.(sandboxId, new Error("cleanup_failed"));
   }
 
   /**
@@ -498,7 +503,7 @@ export class CleanSandboxPool {
     return cleanupWarmPoolOrphansWithClient(this.client, {
       protectedSandboxIds: new Set([...activeSandboxIds, ...this.listIdleSandboxIds(), ...this.handingOffIds]),
       protectedAttemptIds: this.inflightAttemptIds,
-      onRemoved: id => this.unconfirmedIds.delete(id),
+      onRemoved: id => this.confirmRemoval(id),
     });
   }
 

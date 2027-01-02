@@ -252,21 +252,222 @@ if (testDatabaseUrl) test("#2036 真实领单与 Worker 租约按同一网络和
       await sql`UPDATE jobs SET status='failed' WHERE id=${target}`;
     });
     const protectPool = (pool: CleanSandboxPool) => registry.registerWarmPoolLeaseProtectionProvider(() => ({
-      ...pool.listProtectedLeaseHandles(), idleSandboxIds: pool.listIdleSandboxIds(),
+      ...pool.listProtectedLeaseHandles("active"), idleSandboxIds: pool.listIdleSandboxIds(),
+      onReleased: id => pool.confirmRemoval(id),
     }));
     const clearPool = () => registry.registerWarmPoolLeaseProtectionProvider(() => ({
       sandboxIds: [], idleSandboxIds: [], inflightAttemptIds: [],
     }));
+    const startProvision = async () => {
+      const { createAttempt, beginEffect } = await import("../job-attempt/index.js");
+      const { asSqlExecutor } = await import("../../db-types.js");
+      const jobId = await enqueue(5);
+      await sql`UPDATE jobs SET status='provisioning' WHERE id=${jobId}`;
+      const attempt = await sql.begin(tx => createAttempt(asSqlExecutor(tx), jobId));
+      assert.ok(typeof attempt.id === "string");
+      const attemptId = attempt.id;
+      await sql.begin(tx => beginEffect(asSqlExecutor(tx), attemptId, {
+        effectId: "provision:1", kind: "provision", step: 1, replayPolicy: "never",
+        resourceIdentity: { job_id: jobId, attempt_id: attemptId },
+      }));
+      return { jobId, attemptId };
+    };
+    const assertSlotRestored = async () => {
+      const claim = await registry.claimWorkerForDispatch({ placement: "local" });
+      assert.ok(claim && claim.id === local);
+      await registry.releaseSandboxLease(claim.reservationId);
+    };
+    await t.test("#2069 重启清除冷建占位，不改写未知效果，不提前释放在途预留", async () => {
+      const { createSqlJobLifecycleApplication } = await import("../job-lifecycle/index.js");
+      const owner = await startProvision();
+      const reservation = await registry.claimWorkerForDispatch({ placement: "local", ...owner });
+      assert.ok(reservation);
+      try {
+        await registry.releaseOrphanSandboxLeases(client);
+        assert.equal(await registry.lookupSandboxLease(reservation.reservationId), local);
+        const { orphaned } = await createSqlJobLifecycleApplication(sql).reconcileProvisioning();
+        assert.ok(orphaned.some(row => row.id === owner.jobId));
+        assert.equal(await registry.releaseOrphanSandboxLeases(client), 1);
+        assert.equal(await registry.releaseOrphanSandboxLeases(client), 0);
+        const [effect] = await sql`SELECT status, settlement_json FROM job_attempt_effects WHERE attempt_id=${owner.attemptId}`;
+        assert.ok(effect.status === "unknown" || effect.settlement_json?.result === "unknown_effect");
+        await assertSlotRestored();
+      } finally {
+        await registry.releaseSandboxLease(reservation.reservationId);
+        await sql`DELETE FROM jobs WHERE id=${owner.jobId}`;
+      }
+    });
+    await t.test("#2069 取消后创建仍在途时保留本次预留，迟到句柄只清理一次", async () => {
+      const owner = await startProvision();
+      const transport = sandboxTransport(process.env.OPEN_SANDBOX_DOMAIN!, [], []);
+      const create = transport.create;
+      let entered!: () => void, resume!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const held = new Promise<void>(resolve => { resume = resolve; });
+      transport.create = async input => { entered(); await held; return create(input); };
+      const destroy = transport.destroy!;
+      let destroyed = 0;
+      transport.destroy = async id => { destroyed++; await destroy(id); };
+      const plane = createWorkerPlaneOpenSandboxClient({ createClient: () => transport });
+      const active = new OpenSandboxRunner(plane);
+      const { interruptProvision, registerProvisionCancellation } = await import("../job-attempt/index.js");
+      const abort = new AbortController();
+      const unregister = registerProvisionCancellation(owner.jobId, {
+        attemptId: owner.attemptId, abortController: abort, cancelProvision: () => active.cancelProvision(owner),
+      });
+      const rejected = assert.rejects(active.provision({ ...provision(owner.jobId, owner.attemptId, "none"), signal: abort.signal }), /取消/);
+      await started;
+      await sql`UPDATE jobs SET status='cancelled' WHERE id=${owner.jobId}`;
+      let returned = false;
+      const cancelling = interruptProvision(owner.jobId, owner.attemptId).then(result => { returned = true; return result; });
+      try {
+        await registry.releaseOrphanSandboxLeases(plane);
+        assert.equal(abort.signal.aborted, true);
+        assert.equal(returned, false);
+        assert.equal(await registry.claimWorkerForDispatch({ placement: "local" }), null);
+      } finally {
+        resume();
+        assert.equal(await cancelling, true);
+        await rejected;
+        unregister();
+        await sql`DELETE FROM jobs WHERE id=${owner.jobId}`;
+      }
+      assert.equal(destroyed, 1);
+      await assertSlotRestored();
+    });
+    for (const warm of [false, true]) {
+      await t.test(`#2069 重启后仅凭原宿主完整列表回收消失的${warm ? "预热" : "冷建未知"}句柄`, async () => {
+        const owner = warm ? { jobId: "warm-pool", attemptId: `warm-${randomUUID()}` } : await startProvision();
+        const sandboxId = randomUUID();
+        const lease = { ...owner, workerId: local, sandboxId };
+        await registry.recordSandboxLease(lease);
+        const transport = sandboxTransport(process.env.OPEN_SANDBOX_DOMAIN!, [], []);
+        const queries: string[] = [];
+        let destroyed = 0;
+        transport.destroy = async () => { destroyed++; };
+        const restarted = createWorkerPlaneOpenSandboxClient({ createClient: connection => {
+          queries.push(connection.domain);
+          return transport;
+        } });
+        const reconcile = () => registry.releaseOrphanSandboxLeases(restarted);
+        try {
+          if (!warm) {
+            assert.equal(await reconcile(), 0, "活跃任务仍占用容量");
+            await sql`UPDATE jobs SET status='orphan' WHERE id=${owner.jobId}`;
+            await sql`UPDATE job_attempt_effects SET status='unknown' WHERE attempt_id=${owner.attemptId}`;
+          }
+          const unavailable = createWorkerPlaneOpenSandboxClient({
+            listWorkers: async () => (await registry.listWorkerNodes()).filter(node => node.id !== local),
+            createClient: () => transport,
+          });
+          assert.equal(await registry.releaseOrphanSandboxLeases(unavailable), 0, "其他宿主空列表不能证明回收");
+          const noKey = createWorkerPlaneOpenSandboxClient({ createClient: () => transport, apiKeyOf: () => undefined });
+          assert.equal(await registry.releaseOrphanSandboxLeases(noKey), 0, "缺少原宿主凭据不能释放");
+          transport.list = async () => { throw new Error("原宿主暂时不可查"); };
+          assert.equal(await reconcile(), 0);
+          const exact = { ...owner, resourceId: sandboxId };
+          for (const items of [[exact], [{ ...exact, jobId: "other" }], [{ ...exact, resourceId: randomUUID() }], [exact, exact]]) {
+            transport.list = async () => items;
+            assert.equal(await reconcile(), 0);
+          }
+          transport.list = async filter => { assert.equal(filter, undefined); return []; };
+          const other = randomUUID();
+          await registry.recordSandboxLease({ ...lease, sandboxId: other, workerId: plain });
+          try {
+            assert.equal(await reconcile(), 0, "同轮存在多条真实租约");
+          } finally {
+            await registry.releaseSandboxLease(other);
+          }
+          assert.equal(await registry.lookupSandboxLease(sandboxId), local);
+          assert.equal(await registry.claimWorkerForDispatch({ placement: "local" }), null);
+          transport.list = async () => {
+            await registry.releaseSandboxLease(sandboxId);
+            await registry.recordSandboxLease(lease);
+            return [];
+          };
+          assert.equal(await reconcile(), 0, "查询期间重建的同名租约不能沿用旧回执");
+          transport.list = async () => [];
+          assert.equal(await reconcile(), 1);
+          assert.equal(await reconcile(), 0);
+          assert.equal(await registry.lookupSandboxLease(sandboxId), null);
+          assert.deepEqual(queries, [process.env.OPEN_SANDBOX_DOMAIN]);
+          assert.equal(destroyed, 0);
+          await assertSlotRestored();
+        } finally {
+          await registry.releaseSandboxLease(sandboxId);
+          if (!warm) await sql`DELETE FROM jobs WHERE id=${owner.jobId}`;
+        }
+      });
+    }
+    await t.test("#2069 预热清理复核前容器退出，只在原宿主确认同名资源也消失后回收", async () => {
+      const resource = { jobId: "warm-pool", attemptId: `warm-${randomUUID()}`, resourceId: randomUUID() };
+      const transport = sandboxTransport(process.env.OPEN_SANDBOX_DOMAIN!, [], []);
+      const destroyed: string[] = [];
+      transport.destroy = async id => { destroyed.push(id); };
+      const plane = createWorkerPlaneOpenSandboxClient({
+        listWorkers: async () => (await registry.listWorkerNodes()).filter(node => node.id === local),
+        createClient: () => transport,
+      });
+      await registry.recordSandboxLease({ ...resource, sandboxId: resource.resourceId, workerId: local });
+      try {
+        const foreign = createWorkerPlaneOpenSandboxClient({
+          createClient: connection => connection.domain === process.env.OPEN_SANDBOX_DOMAIN
+            ? transport : { ...transport, list: async () => [resource] },
+          listWorkers: async () => (await registry.listWorkerNodes()).filter(node => node.id === local || node.id === plain),
+        });
+        await new OpenSandboxRunner(foreign).cleanupWarmPoolOrphans();
+        assert.deepEqual(destroyed, [], "异主列表不能授权向原宿主发起删除");
+        assert.equal(await registry.lookupSandboxLease(resource.resourceId), local);
+        transport.list = async filter => filter ? [] : [{ ...resource, jobId: "other" }];
+        await assert.rejects(plane.destroy!(resource.resourceId, resource), /OWNER_UNKNOWN/);
+        assert.deepEqual(destroyed, []);
+        assert.equal(await registry.lookupSandboxLease(resource.resourceId), local);
+        transport.list = async filter => filter?.jobId && !filter.attemptId ? [resource] : [];
+        const restarted = new OpenSandboxRunner(plane);
+        assert.deepEqual(await restarted.cleanupWarmPoolOrphans(), { removed: 1, failed: 0 });
+        assert.equal(await registry.lookupSandboxLease(resource.resourceId), null);
+        assert.deepEqual(destroyed, [resource.resourceId]);
+        await assertSlotRestored();
+      } finally {
+        await registry.releaseSandboxLease(resource.resourceId);
+      }
+    });
+    await t.test("#2069 预热交接失败后，原宿主确认缺席才清除未确认标记和租约", async () => {
+      const transport = sandboxTransport(process.env.OPEN_SANDBOX_DOMAIN!, [], []);
+      const plane = createWorkerPlaneOpenSandboxClient({
+        createClient: () => transport,
+        rebindLease: async () => { throw new Error("模拟改绑失败"); },
+      });
+      const pool = new CleanSandboxPool(plane, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+      protectPool(pool);
+      const input = provision(randomUUID(), randomUUID(), "none");
+      try {
+        assert.equal(await pool.warm(input), 1);
+        const [id] = pool.listIdleSandboxIds();
+        assert.ok(id);
+        let queries = 0;
+        transport.list = async () => { queries++; return []; };
+        assert.equal(await registry.releaseOrphanSandboxLeases(plane), 0, "活池持有的句柄不得释放");
+        assert.equal(queries, 0);
+        transport.destroy = async () => { throw new Error("未收到回执"); };
+        const warmRunner = new OpenSandboxRunner(plane, undefined, { warmPool: pool });
+        await assert.rejects(warmRunner.provision(input), /模拟改绑失败/);
+        assert.ok(pool.listProtectedLeaseHandles().sandboxIds.includes(id));
+        assert.equal(await registry.lookupSandboxLease(id), local);
+        assert.equal(await registry.releaseOrphanSandboxLeases(plane), 1);
+        assert.equal(queries, 1);
+        assert.ok(!pool.listProtectedLeaseHandles().sandboxIds.includes(id));
+        assert.equal(await registry.lookupSandboxLease(id), null);
+        await assertSlotRestored();
+      } finally {
+        await pool.close();
+        clearPool();
+      }
+    });
     for (const scenario of ["冷建", "预热移交", "补池"]) {
       await t.test(`#2069 ${scenario}拒绝后跨清理周期和重启保留归属与容量，确认回收后才释放`, async () => {
         const warm = scenario !== "冷建";
-        const { createAttempt, beginEffect } = await import("../job-attempt/index.js");
-        const { asSqlExecutor } = await import("../../db-types.js");
-        const jobId = await enqueue(5);
-        await sql`UPDATE jobs SET status='provisioning' WHERE id=${jobId}`;
-        const attempt = await sql.begin(tx => createAttempt(asSqlExecutor(tx), jobId));
-        assert.ok(typeof attempt.id === "string");
-        const attemptId = attempt.id;
+        const { jobId, attemptId } = await startProvision();
         const input = provision(jobId, attemptId, "none");
         const created: OpenSandboxCreateInput[] = [];
         const commands: string[] = [];
@@ -304,26 +505,23 @@ if (testDatabaseUrl) test("#2036 真实领单与 Worker 租约按同一网络和
             await sql`UPDATE jobs SET status='provisioning' WHERE id=${jobId}`;
             deny = true;
           }
-          await sql.begin(tx => beginEffect(asSqlExecutor(tx), attemptId, {
-            effectId: "provision:1", kind: "provision", step: 1, replayPolicy: "never",
-            resourceIdentity: { job_id: jobId, attempt_id: attemptId },
-          }));
           const failed = new OpenSandboxRunner(original, undefined, warm ? { warmPool: pool } : {});
           if (scenario !== "补池") await assert.rejects(failed.provision(input), /cleanup_failed/);
           assert.deepEqual(commands, []);
           assert.equal(created.length, 1);
           await sql`UPDATE jobs SET status='failed',finished_at=now() WHERE id=${jobId}`;
           await sql`UPDATE job_attempts SET status='failed',finished_at=now() WHERE id=${attemptId}`;
-          await registry.releaseOrphanSandboxLeases();
+          await registry.releaseOrphanSandboxLeases(original);
           assert.equal(await registry.lookupSandboxLease(sandboxId), local);
           if (warm) assert.ok(pool.listProtectedLeaseHandles().sandboxIds.includes(sandboxId));
           await pool.close();
           clearPool();
           await sql`UPDATE job_attempt_effects SET status='unknown' WHERE attempt_id=${attemptId}`;
-          await registry.releaseOrphanSandboxLeases();
+          const afterRestart = plane();
+          await registry.releaseOrphanSandboxLeases(afterRestart);
           assert.equal(await registry.lookupSandboxLease(sandboxId), local);
           assert.equal(await registry.claimWorkerForDispatch({ placement: "isolated" }), null);
-          const restarted = new OpenSandboxRunner(plane());
+          const restarted = new OpenSandboxRunner(afterRestart);
           mayDestroy = true;
           if (warm) {
             assert.deepEqual(await restarted.cleanupWarmPoolOrphans(), { removed: 1, failed: 0 });

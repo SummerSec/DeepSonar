@@ -23,9 +23,13 @@ import {
   workerStaleAfterMs,
   type ClaimWorkerOptions,
   type WorkerDispatchClaim,
+  type WorkerLeaseSource,
 } from "./registry.js";
 
 export type WorkerClientFactory = (connection: OpenSandboxConnection) => OpenSandboxClient;
+
+// 预热池把列表中的原对象交回销毁；来源只在本进程传递，不能由宿主标签声明。
+const listedWorker = Symbol("listedWorker");
 
 export type WorkerPlaneDeps = {
   createClient: WorkerClientFactory;
@@ -43,7 +47,7 @@ export type WorkerPlaneDeps = {
   lookupLease?: (sandboxId: string) => Promise<string | null>;
   lookupProvisionLease?: typeof lookupProvisionLease;
   rebindLease?: (input: { sandboxId: string; jobId: string; attemptId: string }) => Promise<void>;
-  releaseLease?: (sandboxId: string) => Promise<void>;
+  releaseLease?: typeof releaseSandboxLease;
   apiKeyOf?: (workerId: string) => string | undefined;
 };
 
@@ -70,7 +74,8 @@ async function matchingReceipts(client: OpenSandboxClient, filter: { jobId: stri
   return matches;
 }
 
-export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): OpenSandboxClient {
+export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): OpenSandboxClient & WorkerLeaseSource {
+  const inflightReservations = new Set<string>();
   const clients = new Map<string, { connection: OpenSandboxConnection; client: OpenSandboxClient }>();
   // #1309：记录单次 create 尝试命中的精确 worker，供 verifyAbsent 直接查询该 worker（绝不跨节点漏查）。
   const attemptedCreateWorkers = new Map<string, { workerId: string; sandboxId?: string }>();
@@ -106,6 +111,13 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
 
   return {
     managesOutboundCreateFence: true,
+    inflightReservations,
+    async listOnWorker(workerId) {
+      const [node, duplicate] = (await listWorkers()).filter(node => node.id === workerId);
+      if (!node || duplicate) return null;
+      const client = clientFor(node);
+      return client ? client.list() : null;
+    },
     async create(input) {
       const placement = createPlacement(input);
       const jobId = input.metadata["deepsonar.job"];
@@ -126,12 +138,14 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
         attemptedCreateWorkers.set(key, owner);
       }
       let reserved: string | undefined = claimed.reservationId;
+      inflightReservations.add(reserved);
       try {
         const gatewayIp = claimed.kind === "remote" && placement === "gateway" ? remoteGatewayIp(claimed) : undefined;
         if (claimed.kind === "remote" && placement !== "isolated" && !gatewayIp) throw new WorkerPlaneNoCapacityError();
         const client = clientFor(claimed);
         if (!client) throw new Error(`WORKER_PLANE_API_KEY_MISSING: ${claimed.id}`);
         const { onBeforeOutboundCreate, ...outboundInput } = input;
+        if (outboundInput.signal?.aborted) throw new Error("provision 已取消");
         onBeforeOutboundCreate?.();
         const session = await client.create(outboundInput);
         try {
@@ -158,6 +172,7 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
         if (gatewayIp) session.remoteGatewayIp = gatewayIp;
         return session;
       } finally {
+        inflightReservations.delete(claimed.reservationId);
         if (reserved) await releaseLease(reserved).catch((err) => warnSwallowedError("worker-nodes-multiplex", "release_lease", err, { workerId: claimed.id }));
       }
     },
@@ -202,17 +217,24 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
     async destroy(id, expected) {
       if (!validSandboxId(id)) throw new Error("WORKER_PLANE_INVALID_SANDBOX_ID");
       const workerId = await lookupLease(id);
-      if (!workerId) throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
-      const node = (await listWorkers()).find(item => item.id === workerId);
-      if (!node) throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNAVAILABLE");
+      if (!workerId || (expected && listedWorker in expected && expected[listedWorker] !== workerId)) {
+        throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
+      }
+      const [node, duplicate] = (await listWorkers()).filter(node => node.id === workerId);
+      if (!node || duplicate) throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNAVAILABLE");
       const client = clientFor(node);
       if (!client) throw new Error("WORKER_PLANE_API_KEY_MISSING");
       if (!client.destroy) throw new Error("WORKER_PLANE_DESTROY_UNSUPPORTED");
       if (expected) {
         const lease = await (options.lookupProvisionLease ?? lookupProvisionLease)(expected);
         if (lease?.workerId !== workerId || lease.sandboxId !== id) throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
-        const matches = await matchingReceipts(client, expected);
-        if (matches?.length !== 1 || matches[0].resourceId !== id) throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
+        // 过滤列表为空不能证明同名异标资源不存在。完整列表只允许唯一精确匹配或确实缺席。
+        const related = (await client.list()).filter(item => item.resourceId === id
+          || (item.jobId === expected.jobId && item.attemptId === expected.attemptId));
+        if (related.length > 1 || related.some(item => item.resourceId !== id
+          || item.jobId !== expected.jobId || item.attemptId !== expected.attemptId)) {
+          throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
+        }
       }
       await client.destroy(id);
       // Only this persisted owner is authoritative. A partial multi-worker list
@@ -222,7 +244,7 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       }
       // Failed/unconfirmed destroys keep ownership and capacity. The registry
       // also retains a waiting_human run's lease until its SQL settlement commits.
-      await releaseLease(id);
+      await releaseLease(id, { workerId, expected });
     },
     async rebindLease(input) {
       await rebindLease(input);
@@ -232,7 +254,9 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       for (const node of await listWorkers()) {
         const client = clientFor(node);
         if (!client) continue;
-        items.push(...await client.list(filter));
+        for (const item of await client.list(filter)) {
+          items.push(item.jobId === WARM_POOL_JOB_META ? { ...item, [listedWorker]: node.id } : item);
+        }
       }
       return items;
     },
