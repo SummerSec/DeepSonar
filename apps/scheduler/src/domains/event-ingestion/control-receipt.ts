@@ -9,6 +9,14 @@ export async function readControlReceiptByKey(db: typeof sql, jobId: string, key
   return row?.payload_json as Record<string, unknown> | undefined;
 }
 
+// 保留历史提案回执。只有同一 Job 已提交的完成拒绝可以撤销对应事件的落盘资格。
+export async function hubDecisionInvalidated(db: typeof sql, jobId: string, eventId: string): Promise<boolean> {
+  const [row] = await db`SELECT 1 FROM events WHERE job_id=${jobId} AND type='control_receipt'
+    AND payload_json->>'operation'='mark_job_done' AND payload_json->>'status'='rejected'
+    AND payload_json->>'invalidated_hub_event_id'=${eventId} LIMIT 1`;
+  return Boolean(row);
+}
+
 export function controlInputDigest(input: unknown): string {
   const canonical = (value: unknown): string => {
     if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";

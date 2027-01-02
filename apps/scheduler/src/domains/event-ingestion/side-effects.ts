@@ -100,7 +100,7 @@ import { resolveReportOpenUI } from "../../report-openui.js";
 import { validateCompletionRecoveryDecision, applyCompletionRecoveryDecision } from "../job-attempt/recovery.js";
 import { selectModelsForRequirements } from "../provider-adapter/index.js";
 import { findCompletionProhibition } from "../../prompt-completion-conflict.js";
-import { computeHubDecisionRevision, type HubDecisionRevisionLookup } from "../hub-orchestration/decision-revision.js";
+import { computeHubDecisionRevision, hubDecisionRevisionConflict, type HubDecisionRevisionLookup } from "../hub-orchestration/decision-revision.js";
 
 export interface EventSideEffectServices {
   hubReferenceLookup?: HubReferenceLookup;
@@ -600,21 +600,8 @@ export function createEventIngestionSideEffectApplication(
         canvasId,
         jobId,
       );
-      if (currentRevision !== decision.expected_revision) {
-        throw new ControlInputError(
-          "hub_decision_revision_conflict",
-          "画布决策态已变更，expected_revision 与当前语义版本不一致；请先调用 graph_query 读取最新状态与 hub_decision_revision 后重新评估并重提。",
-          "expected_revision",
-          {
-            expected_revision: decision.expected_revision,
-            current_revision: currentRevision,
-            expected: {
-              kind: "hub_decision_revision",
-              current_revision: currentRevision,
-            },
-          },
-        );
-      }
+      const conflict = hubDecisionRevisionConflict(decision.expected_revision, currentRevision);
+      if (conflict) throw conflict;
     }
     const referenceNodes = await assertHubDecisionCanvasReferences(tx, canvasId, decision, services.hubReferenceLookup);
     const rules = await ports.rulesForProject(tx, job.project_id as string);

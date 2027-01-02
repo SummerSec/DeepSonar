@@ -270,6 +270,28 @@ if (!testDatabaseUrl) {
       assert.equal(reachabilityGate.ok, true);
       assert.deepEqual(reachabilityGate.blockers, []);
 
+      // #2197：覆盖前沿可改写旧行。本轮接手外部条目不应抹去修改前的版本，其他任务再写必须可见。
+      const hubId = randomUUID();
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
+        VALUES(${hubId},${projectId},${otherCanvasId},'hub_reason','running','{"role_kind":"hub"}')`;
+      const revision = () => computeHubDecisionRevision(sql, otherCanvasId, hubId);
+      const { asSqlExecutor } = await import("../../db-types.js");
+      const update = (jobId: string, key: string, status: "untested" | "in_progress" | "blocked") =>
+        sql.begin(tx => upsertCoverageItemsTx(asSqlExecutor(tx), {
+          projectId, canvasId: otherCanvasId, jobId, eventId: randomUUID(),
+          items: [{ item_key: key, surface_kind: "endpoint", status }],
+        }));
+      const before = await revision();
+      await update(hubId, "GET /api/new", "untested");
+      assert.equal(await revision(), before);
+      await update(hubId, "GET /api/reachability-open", "in_progress");
+      assert.equal(await revision(), before);
+      await update(otherWorkerJobId, "GET /api/new", "in_progress");
+      const external = await revision();
+      assert.notEqual(external, before);
+      await update(hubId, "GET /api/new", "blocked");
+      assert.equal(await revision(), external);
+
       // 7. Coverage frontier NEVER bypasses Verify hard gate
       const findingNodeId = randomUUID();
       const findingId = randomUUID();
