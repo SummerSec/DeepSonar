@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { sql } from "../../db.js";
+import { ControlInputError } from "../../control-input.js";
 
 export type HubDecisionRevisionQueryTx = typeof sql;
 
@@ -136,31 +137,37 @@ export function hubDecisionRevisionFromState(state: HubDecisionRevisionState): s
   return `hrev:${digest}`;
 }
 
+export function hubDecisionRevisionConflict(expected: string, current: string): ControlInputError | null {
+  if (expected === current) return null;
+  return new ControlInputError(
+    "hub_decision_revision_conflict",
+    "画布决策态已变更，expected_revision 与当前语义版本不一致；请先调用 graph_query 读取最新状态与 hub_decision_revision 后重新评估并重提。",
+    "expected_revision",
+    { expected_revision: expected, current_revision: current, expected: { kind: "hub_decision_revision", current_revision: current } },
+  );
+}
+
 export async function computeHubDecisionRevision(
   tx: HubDecisionRevisionQueryTx,
   canvasId: string,
   excludeJobId?: string | null,
 ): Promise<string> {
-  const jobs = excludeJobId
-    ? await tx<HubDecisionRevisionJobRow[]>`
-        SELECT id, type, status, finished_at
-        FROM jobs
-        WHERE canvas_id = ${canvasId}
-          AND id <> ${excludeJobId}
-          AND type NOT IN ('report')
-        ORDER BY id ASC`
-    : await tx<HubDecisionRevisionJobRow[]>`
-        SELECT id, type, status, finished_at
-        FROM jobs
-        WHERE canvas_id = ${canvasId}
-          AND type NOT IN ('report')
-        ORDER BY id ASC`;
+  const self = excludeJobId ?? null;
+  const jobs = await tx<HubDecisionRevisionJobRow[]>`
+    SELECT id, type, status, finished_at FROM jobs
+    WHERE canvas_id = ${canvasId} AND id IS DISTINCT FROM ${self} AND type <> 'report'
+    ORDER BY id ASC`;
 
+  // 创建者不一定是最后写入者。保留无归属记录、后续验证和人工处置；消息只计入到达，不计本轮 ACK。
   const nodes = await tx<HubDecisionRevisionNodeRow[]>`
     SELECT id, node_type, status, verification_status, updated_at
     FROM canvas_nodes
     WHERE canvas_id = ${canvasId}
       AND node_type IN ('root', 'fact', 'finding')
+      AND (job_id IS NULL OR job_id IS DISTINCT FROM ${self} OR node_type = 'root'
+        OR updated_at <> created_at OR status <> 'open' OR verification_status <> 'unverified')
+    UNION ALL
+    SELECT human_node_id, 'human', NULL, NULL, created_at FROM human_messages WHERE canvas_id = ${canvasId}
     ORDER BY id ASC`;
 
   const findings = await tx<HubDecisionRevisionFindingRow[]>`
@@ -168,24 +175,35 @@ export async function computeHubDecisionRevision(
     FROM findings f
     JOIN jobs j ON j.id = f.job_id
     WHERE j.canvas_id = ${canvasId}
+      AND (f.job_id IS DISTINCT FROM ${self} OR f.verify_status <> 'pending' OR f.disposition <> 'open'
+        OR f.updated_at <> f.created_at)
     ORDER BY f.id ASC`;
 
   const humanRequests = await tx<HubDecisionRevisionHumanRequestRow[]>`
     SELECT id, status, revision, answered_at, resumed_at, closed_at
     FROM human_requests
     WHERE canvas_id = ${canvasId}
+      AND (job_id IS DISTINCT FROM ${self} OR revision > 0 OR status <> 'open')
     ORDER BY id ASC`;
 
   const workspaceSnapshots = await tx<HubDecisionRevisionSnapshotRow[]>`
     SELECT id, kind, snapshot_version, status, revoked_at, archived_at
     FROM canvas_workspace_snapshots
     WHERE canvas_id = ${canvasId}
+      AND (created_by_job_id IS NULL OR created_by_job_id IS DISTINCT FROM ${self} OR origin <> 'agent' OR status <> 'active')
     ORDER BY id ASC`;
 
   const coverageItems = await tx<HubDecisionRevisionCoverageRow[]>`
     SELECT id, item_key, status, evidence_fact_id, updated_at
     FROM canvas_coverage_items
-    WHERE canvas_id = ${canvasId}
+    WHERE canvas_id = ${canvasId} AND (last_job_id IS NULL OR last_job_id IS DISTINCT FROM ${self})
+    UNION ALL
+    (SELECT DISTINCT ON (c.id) c.id, c.item_key, p.status, p.evidence_fact_id, p.updated_at
+     FROM events e CROSS JOIN LATERAL jsonb_to_recordset(e.payload_json->'prior_coverage')
+       AS p(id uuid, status text, evidence_fact_id uuid, updated_at timestamptz)
+     JOIN canvas_coverage_items c ON c.id=p.id AND c.last_job_id=e.job_id
+     WHERE e.job_id=${self} AND e.type='coverage' AND c.canvas_id=${canvasId}
+     ORDER BY c.id, e.job_seq DESC)
     ORDER BY id ASC`;
 
   return hubDecisionRevisionFromState({

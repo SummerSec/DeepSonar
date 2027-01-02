@@ -23,7 +23,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { MODEL_REQUEST_POLICY_BASE_URL, contextIdentity, matchesProcessInnerCompletionRefusal, matchesStructuredCompletionRefusal, normalizeRuntimeErrorDetails, requireAgentCliRuntimeAdapter, runRealAgent, type ContextState, type RealAgentResult } from "@deepsonar/runtime-sandbox";
 import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, type ReportCitations, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
 import { config } from "./config.js";
-import { resolveSandboxModelRetryMaxAttempts } from "./runtime-knobs.js";
+import { frozenPiRpcLimits, resolveSandboxModelRetryMaxAttempts } from "./runtime-knobs.js";
 import { compactPromptForContextWindowRetry, readContextWindowCompactRetryMarker } from "./context-window-exceeded.js";
 import { runner, sharedAssetsVolumeManager } from "./runtime.js";
 import {
@@ -38,6 +38,7 @@ import { handleCapabilityDiscovery } from "./domains/capability-pack/index.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import { sql } from "./db.js";
 import { validateCompletionRecoveryDecision } from "./domains/job-attempt/recovery.js";
+import { asJsonRecord } from "./json-record.js";
 import { buildGraphSnapshot, parseHubDecisionPayload, type GraphScope, type HubDecision } from "./graph.js";
 import { composeStablePrompt, stableJsonStringify } from "./prompt-prefix-stability.js";
 import { appendDynamicPromptSuffix, buildHubTriggerPromptSuffix, buildReportPromptParts, buildWorkerRolePromptParts, composeRolePrompt } from "./role-prompt-prefix.js";
@@ -1280,6 +1281,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
   let findingCount = 0, factCount = 0, acknowledgedHumanMessages = 0, allowHubDoneWithoutDecision = false;
   const semanticState: DeferredSemanticState = { done: null, hub: null, human: null };
   let completionReservation: string | null = null;
+  const invalidatedHubEvents = new Set<string>();
   let planReservation: {eventId:string;type:string} | null = null;
   const publishSharedAsset = createSharedAssetPublisher({
     jobId, attemptId, projectId: job.project_id as string,
@@ -1408,6 +1410,9 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
     if (event.type === "hub_decision") {
       assertSemanticTerminalExclusivity(semanticState, "hub_decision");
       const decision = event.payload;
+      if (invalidatedHubEvents.has(eventId) || (invalidatedHubEvents.size && !decision.expected_revision)) {
+        throw invalidToolPayload("submit_hub_decision", "请用新的 Idempotency-Key 和重读后的 expected_revision 提交决策。", "expected_revision");
+      }
       const intents = "intents" in decision ? decision.intents : undefined;
       if (intents?.some((intent) => !availableHubRoleNames.has(intent.role))) {
         const invalidIndex = intents.findIndex((intent) => !availableHubRoleNames.has(intent.role));
@@ -1545,7 +1550,15 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         statusCode: 409, errorCode: "COMPLETION_ATTEMPT_CHANGED", retryable: false,
       });
     }
-    if (context.completionPhase === "abort") { if (completionReservation === context.eventId) completionReservation = null; return {}; }
+    if (context.completionPhase === "abort") {
+      if (completionReservation === context.eventId) completionReservation = null;
+      const stale = context.invalidatedHubEventId;
+      if (stale && !semanticState.done && semanticState.hub?.eventId === stale) {
+        invalidatedHubEvents.add(stale);
+        semanticState.hub = null;
+      }
+      return {};
+    }
     const knowledgeResult = await knowledgeRuntime(context);
     if (knowledgeResult !== undefined) return knowledgeResult;
     const withSkillCatalogFailure = async (run: () => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> => {
@@ -1684,7 +1697,8 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
     if(context.planPhase==="prepare") return {plan_prepared:true};
     if(context.planPhase==="commit") planReservation=null;
     if (operation === "mark_job_done" && context.completionPhase === "prepare") {
-      return { completion_prepared: true };
+      const hub = semanticState.hub;
+      return { completion_prepared: true, hub_event_id: hub?.eventId, expected_revision: asJsonRecord(hub?.payload).expected_revision };
     }
     if (operation === "mark_job_done" && context.completionPhase === "commit") completionReservation = null;
     return { accepted: true, operation, completion_ready: Boolean(semanticState.done), ...(semanticResult ?? {}) };
@@ -1785,7 +1799,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       runtimeImageKey: snapshot.runtime_image.image_key,
       model: runtimeModel,
       ...(piLaunch ? { modelProvider: piLaunch.provider } : {}),
-      ...(provider === "pi" ? { modelBudget: snapshot.model_budget,
+      ...(provider === "pi" ? { modelBudget: snapshot.model_budget, piRpc: frozenPiRpcLimits(frozenKnobs),
         recoveryGuard: createPiRuntimeRecoveryGuard(sql, jobId, attemptId ?? "", localTerminal) } : {}),
       reasoning,
       dshProvider,

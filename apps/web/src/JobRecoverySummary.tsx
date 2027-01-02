@@ -1,5 +1,6 @@
 import type { JobDetail, JobEvent } from "./api";
 import { splitJobUnsettledEffects } from "./components/EffectReconciliationView";
+import { failureReasonLabel } from "./AttemptFailure";
 import { formatTime } from "./ui";
 
 function stopReason(detail: JobDetail) {
@@ -21,6 +22,10 @@ function stopReason(detail: JobDetail) {
   if (diagnostic?.match_status === "matched" && diagnostic.workload === "main" && diagnostic.attempt_id === attempt?.id) {
     if (diagnostic.category === "stream_truncated") return "运行失败，末次主请求的响应提前结束";
     if (diagnostic.category === "upstream_error") return "运行失败，末次主请求收到上游报错";
+  }
+  const code = attempt?.failure_reason;
+  if (attempt?.status === "failed" && code && code !== "other" && code !== "exception") {
+    return `运行失败，${failureReasonLabel(code)}`;
   }
   return "运行失败，现有记录不足以确认具体原因";
 }

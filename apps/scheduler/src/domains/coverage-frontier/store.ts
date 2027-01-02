@@ -116,10 +116,11 @@ export async function upsertCoverageItemsTx(
   }
 
   const savedByIndex = new Map<number, CoverageFrontierItemView>();
+  const priorCoverage = [];
   for (const entry of ordered) {
     const { item, originalIndex, key } = entry;
     const [existing] = await tx<Array<Record<string, unknown>>>`
-      SELECT id, status, title, surface_kind, evidence_fact_id, details_json
+      SELECT id, status, title, surface_kind, evidence_fact_id, details_json, last_job_id, updated_at
       FROM canvas_coverage_items
       WHERE canvas_id = ${input.canvasId} AND item_key = ${key}
       FOR UPDATE`;
@@ -138,6 +139,10 @@ export async function upsertCoverageItemsTx(
             allowed_next: [...allowedNextCoverageStatuses(currentStatus)],
           },
         );
+      }
+      // 当前任务接手旧行后，版本计算仍须看到被覆盖的外部状态。连续自写不改变这份基线。
+      if (existing.last_job_id !== input.jobId) {
+        priorCoverage.push({ id: existing.id, status: existing.status, evidence_fact_id: existing.evidence_fact_id, updated_at: existing.updated_at });
       }
       const nextTitle = item.title !== undefined ? item.title.trim() : String(existing.title ?? "");
       const nextFactId =
@@ -198,6 +203,7 @@ export async function upsertCoverageItemsTx(
         ${tx.json({
           count: orderedResult.length,
           keys: orderedResult.map((entry) => entry.item_key),
+          ...(priorCoverage.length ? { prior_coverage: priorCoverage } : {}),
           summary,
         } as never)}
       )

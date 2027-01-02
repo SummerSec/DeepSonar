@@ -13,6 +13,67 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+const EGRESS_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024;
+const CGROUP_MEMORY_PEAK_CMD =
+  'cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null';
+
+export function assertCgroupMemoryPeakWithinLimit(rawPeak, limitBytes = EGRESS_MEMORY_LIMIT_BYTES) {
+  const trimmed = String(rawPeak ?? '').trim();
+  assert.match(
+    trimmed,
+    /^[1-9][0-9]*$/,
+    `egress container cgroup memory peak must be a positive integer byte count (got ${JSON.stringify(trimmed)})`,
+  );
+  const cgroupPeakBytes = Number(trimmed);
+  assert.ok(
+    Number.isSafeInteger(cgroupPeakBytes) && cgroupPeakBytes > 0,
+    `egress container cgroup memory peak must be a positive safe integer (got ${JSON.stringify(trimmed)})`,
+  );
+  assert.ok(
+    cgroupPeakBytes < limitBytes,
+    `egress container memory peak (${cgroupPeakBytes} bytes) must stay below ${limitBytes} byte cap`,
+  );
+  return cgroupPeakBytes;
+}
+
+export function readCgroupMemoryPeakBytes(readRaw, limitBytes = EGRESS_MEMORY_LIMIT_BYTES) {
+  let raw;
+  try {
+    raw = readRaw();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new assert.AssertionError({
+      message: `egress container cgroup memory peak unreadable (memory.peak / memory.max_usage_in_bytes): ${detail}`,
+    });
+  }
+  return assertCgroupMemoryPeakWithinLimit(raw, limitBytes);
+}
+
+test('#2126 cgroup memory peak check fails closed on unreadable, zero, invalid, or >= limit values', () => {
+  assert.equal(readCgroupMemoryPeakBytes(() => '123456\n'), 123456);
+  assert.equal(readCgroupMemoryPeakBytes(() => String(EGRESS_MEMORY_LIMIT_BYTES - 1)), EGRESS_MEMORY_LIMIT_BYTES - 1);
+
+  assert.throws(
+    () => readCgroupMemoryPeakBytes(() => { throw new Error('No such file or directory'); }),
+    /cgroup memory peak unreadable/,
+  );
+  for (const bad of ['', '   ', '0', '-1', '12.5', 'NaN', 'Infinity', 'max', '1024 bytes', '99999999999999999999999']) {
+    assert.throws(
+      () => readCgroupMemoryPeakBytes(() => bad),
+      /positive (integer|safe integer)/,
+      `expected failure for raw peak ${JSON.stringify(bad)}`,
+    );
+  }
+  assert.throws(
+    () => readCgroupMemoryPeakBytes(() => String(EGRESS_MEMORY_LIMIT_BYTES)),
+    /must stay below/,
+  );
+  assert.throws(
+    () => readCgroupMemoryPeakBytes(() => String(EGRESS_MEMORY_LIMIT_BYTES + 1)),
+    /must stay below/,
+  );
+});
+
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 const dockerEnabled = process.env.CI === 'true' || process.env.DEEPSONAR_EGRESS_DOCKER_TEST === '1';
 
@@ -713,17 +774,14 @@ print(f"{total} {h.hexdigest()}")
     ));
     assert.equal(stateJson.Running, true, 'egress container must still be running');
     assert.equal(stateJson.OOMKilled, false, 'egress container must NOT be OOMKilled under 512m cap');
-    const cgroupPeakRaw = execFileSync('docker', [
-      'exec', containerName, '/bin/sh', '-c',
-      'cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null || echo 0',
-    ], { encoding: 'utf8' }).trim();
-    const cgroupPeakBytes = Number(cgroupPeakRaw);
-    if (Number.isFinite(cgroupPeakBytes) && cgroupPeakBytes > 0) {
-      assert.ok(
-        cgroupPeakBytes < 512 * 1024 * 1024,
-        `egress container memory peak (${cgroupPeakBytes} bytes) must stay below 512 MiB cap`,
-      );
-    }
+    const cgroupPeakBytes = readCgroupMemoryPeakBytes(
+      () => execFileSync('docker', [
+        'exec', containerName, '/bin/sh', '-c',
+        CGROUP_MEMORY_PEAK_CMD,
+      ], { encoding: 'utf8' }),
+      EGRESS_MEMORY_LIMIT_BYTES,
+    );
+    assert.ok(cgroupPeakBytes > 0 && cgroupPeakBytes < EGRESS_MEMORY_LIMIT_BYTES);
 
     await closeTrafficAuditAttempt(jobId, attemptId);
 

@@ -3,6 +3,7 @@
  * Level A 单节点设计：无外部依赖；多实例时需换 pushgateway/OTel。
  */
 import { sql } from "./db.js";
+import { loadAttemptFailures } from "./attempt-failures.js";
 
 const counters = new Map<string, number>();
 const processGauges = new Map<string, number>();
@@ -187,6 +188,13 @@ const GAUGES: Record<string, Gauge> = {
 
 /** 带标签的抓取期 gauge（#954）：低基数标签（源名）按行展开，缺省无样本即不输出。 */
 const LABELED_GAUGES: Record<string, LabeledGauge> = {
+  deepsonar_job_attempt_failures_7d: {
+    help: "近七个上海日历日内的失败执行数；仅来源明确且紧接的执行成功时 recovered 为 true",
+    query: async () => (await loadAttemptFailures(null)).map(({ failure_code, recovery, recovered, count }) => ({
+      labels: { failure_code, recovered: String(recovered), recovery },
+      value: count,
+    })),
+  },
   deepsonar_skill_source_age_seconds: {
     help: "Seconds since the last successful verification of the approved trusted+enabled Skill source; +Inf when never verified",
     query: async () => (await sql<Array<{ name: string; age: number | string | null }>>`
@@ -203,6 +211,7 @@ const LABELED_GAUGES: Record<string, LabeledGauge> = {
 const HELP: Record<string, string> = {
   deepsonar_jobs_created_total: "Jobs created",
   deepsonar_jobs_failed_total: "Jobs reaching failed/timeout terminal states, by reason",
+  deepsonar_job_transition_audit_failures_total: "按触发方统计终态、授权撤销、验证门禁和自动描述同步的审计写入失败次数",
   deepsonar_jobs_orphan_total: "Jobs marked orphan",
   deepsonar_job_duration_seconds_sum: "Sum of finished job durations (succeeded/failed)",
   deepsonar_job_duration_seconds_count: "Count of finished jobs with duration",
@@ -258,6 +267,7 @@ const HELP: Record<string, string> = {
   deepsonar_hub_budget_exhausted_total: "Hub self-drive stopped because the optional round-count guardrail was exhausted",
   deepsonar_report_auto_retry_total: "Task report jobs automatically re-dispatched after a terminal failure",
   deepsonar_report_root_settled_total: "Canvases whose root left reporting after report retry budget exhaustion",
+  deepsonar_opensandbox_management_claim_transitions_total: "OpenSandbox 管理面导致的新任务领取暂停和恢复次数，按 state 区分",
   deepsonar_opensandbox_create_failures_total: "OpenSandbox provision failures recorded by the create circuit",
   deepsonar_opensandbox_create_circuit_close_ignored_total: "OpenSandbox create circuit successful outcomes ignored because their probe episode is stale or absent",
   deepsonar_opensandbox_create_circuit_close_total: "OpenSandbox create circuit closures after successful provision",
@@ -310,6 +320,7 @@ const PROCESS_GAUGE_HELP: Record<string, string> = {
   deepsonar_runtime_image_gc_retained_in_use: "最近一次安全 GC 因容器引用而保留的版本数量",
   deepsonar_host_disk_used_percent: "Scheduler 监控的宿主文件系统已用百分比",
   deepsonar_host_disk_pressure: "宿主文件系统水位：0=ok, 1=warning, 2=error/unknown",
+  deepsonar_opensandbox_management_claims_paused: "调度器因 OpenSandbox 管理面不可用暂停领取新任务时为 1，否则为 0",
   deepsonar_opensandbox_upload_circuit_open: "OpenSandbox upload circuit state: 0=closed, 1=half_open, 2=open",
   deepsonar_reaper_consecutive_failures: "Reaper 连续出现步骤失败的轮次数（成功一轮归零，#1508）",
   deepsonar_reaper_last_success_timestamp_seconds: "最近一次全部核心步骤成功的 Reaper 轮次 Unix 秒时间戳（尚未成功为 0，#1508）",

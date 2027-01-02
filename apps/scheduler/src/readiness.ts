@@ -547,7 +547,7 @@ export function evaluateReadiness(input: ReadinessEvaluationInput): ReadinessRes
   if (input.openSandboxServer?.level === "ok") {
     checks.push(pass(
       "OPENSANDBOX_SERVER_READY",
-      `OpenSandbox server ${input.openSandboxServer.domain} 可访问。`,
+      "OpenSandbox 管理服务可访问。",
     ));
   } else if (input.openSandboxServer?.level === "unconfigured") {
     checks.push(fail(
@@ -558,7 +558,7 @@ export function evaluateReadiness(input: ReadinessEvaluationInput): ReadinessRes
   } else if (input.openSandboxServer?.level === "error") {
     checks.push(fail(
       "OPENSANDBOX_SERVER_UNAVAILABLE",
-      `OpenSandbox server ${input.openSandboxServer.domain} 不可用${input.openSandboxServer.error ? `：${input.openSandboxServer.error}` : ""}。`,
+      `OpenSandbox 管理服务不可用${input.openSandboxServer.error ? `：${input.openSandboxServer.error}` : ""}。`,
       null,
     ));
   }

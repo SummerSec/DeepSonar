@@ -66,7 +66,7 @@ export async function invokeDurableCompletion(input: {
   let preparedAttempt: string | undefined;
   const result = await recordCompletionProposal({ db: database, jobId: principal.jobId, projectId: principal.projectId,
     snapshotDigest: principal.snapshotSha256, key, revision, rawInput: payload,
-    schemaFailure: input.schemaFailure,
+    schemaFailure: input.schemaFailure, allowedOperations: principal.operationIds,
     prepare: async completionAttemptId => {
       try {
         preparedAttempt = completionAttemptId;
@@ -128,6 +128,11 @@ export async function invokeDurableCompletion(input: {
       error: "Receipt persistence outcome is unknown; query receipt_key before retrying the unchanged key/revision/payload",
       retryable: false }, receipt: undefined };
   });
+  if (result.receipt?.invalidated_hub_event_id) {
+    await invokeRuntimeHandler({ ...context, completionPhase: "abort", completionAttemptId: result.receipt.attempt_id,
+      invalidatedHubEventId: result.receipt.invalidated_hub_event_id,
+    }).catch(err => warnSwallowedError("platform-api-completion", "invalidate_hub_decision", err, { jobId: principal.jobId }));
+  }
   if (result.receipt?.status === "persisted_deferred") {
     // No process is launched here. An original live registration may restore its
     // immutable deferred state. Missing registration leaves the receipt queryable.

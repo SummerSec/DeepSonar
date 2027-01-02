@@ -5,27 +5,26 @@ import {
 } from "../../finding-state-matrix.js";
 import { globalRules } from "../../core.js";
 import { sql } from "../../db.js";
+import { FAILURE_STATUSES, loadAttemptFailures, type AttemptFailureBucket } from "../../attempt-failures.js";
 import {
   belowThresholdFindingSql,
   defaultHumanAttentionFindingSql,
   dismissedOrArchivedFindingSql,
 } from "../finding-verification/attention-scope.js";
 import { FINDING_SEVERITY_KEYS, FINDING_VERIFY_KEYS, fillCountBuckets } from "../finding-verification/project-findings-summary.js";
+import { DASHBOARD_CALENDAR_TIMEZONE, dashboardWindow } from "./calendar.js";
 import {
-  DASHBOARD_CALENDAR_TIMEZONE,
   EXECUTION_SLOT_JOB_STATUSES,
   JOB_STATUS_KEYS,
-  dashboardWindow,
   fillDistribution,
   type DashboardStatusBucket,
 } from "./overview.js";
 
 export const OPS_HIGH_RISK_LIMIT = 20;
 export const OPS_ROLE_LIMIT = 16;
-export const OPS_FAILURE_REASON_LIMIT = 12;
 
 export const SUCCESS_JOB_STATUSES = ["succeeded"] as const;
-export const OPERATIONAL_FAILURE_JOB_STATUSES = ["failed", "timeout", "orphan"] as const;
+export const OPERATIONAL_FAILURE_JOB_STATUSES = FAILURE_STATUSES;
 export const CANCELLED_JOB_STATUSES = ["cancelled"] as const;
 export const THROUGHPUT_JOB_STATUSES = [
   ...SUCCESS_JOB_STATUSES,
@@ -122,6 +121,7 @@ export interface DashboardOps {
       utilization: number | null;
     };
     failure_reasons: DashboardStatusBucket[];
+    manual_recovery: { manual_rerun: number; recovered: number; ratio: number | null };
   };
 }
 
@@ -160,12 +160,6 @@ function durationMs(startedAt: unknown, finishedAt: unknown): number | null {
   return Math.trunc(end - start);
 }
 
-function failureReasonKey(status: string, error: unknown): string {
-  if (status === "timeout" || status === "orphan" || status === "cancelled") return status;
-  const text = asText(error).trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
-  return text ? text.slice(0, 48) : "failed";
-}
-
 export function buildDashboardOps(input: {
   now?: Date;
   projects: number;
@@ -185,8 +179,8 @@ export function buildDashboardOps(input: {
     status: string;
     started_at: string | null;
     finished_at: string | null;
-    error?: string | null;
   }[];
+  attemptFailures: readonly AttemptFailureBucket[];
   waitingHuman: number;
   globalCap: number | null;
 }): DashboardOps {
@@ -218,10 +212,12 @@ export function buildDashboardOps(input: {
     roles.set(key, row);
   }
   const failureReasons = new Map<string, number>();
-  for (const job of finished) {
-    if (job.status === "succeeded") continue;
-    const key = failureReasonKey(job.status, job.error);
-    failureReasons.set(key, (failureReasons.get(key) ?? 0) + 1);
+  let recovered = 0, manual = 0;
+  for (const { failure_code, recovery, recovered: succeeded, count } of input.attemptFailures) {
+    failureReasons.set(failure_code, (failureReasons.get(failure_code) ?? 0) + count);
+    if (!succeeded) continue;
+    recovered += count;
+    if (recovery === "manual_rerun") manual += count;
   }
   const highRisk = input.highRisk.filter((item) => isOpenHighRiskFinding(item));
 
@@ -295,8 +291,8 @@ export function buildDashboardOps(input: {
       },
       failure_reasons: [...failureReasons.entries()]
         .map(([key, count]) => ({ key, count }))
-        .sort((left, right) => right.count - left.count || left.key.localeCompare(right.key))
-        .slice(0, OPS_FAILURE_REASON_LIMIT),
+        .sort((left, right) => right.count - left.count || left.key.localeCompare(right.key)),
+      manual_recovery: { manual_rerun: manual, recovered, ratio: rate(manual, recovered) },
     },
   };
 }
@@ -324,6 +320,7 @@ export async function loadDashboardOps(
     highRiskTotal,
     vulnologyRows,
     finishedRows,
+    attemptFailures,
     waitingHuman,
   ] = await Promise.all([
     sql<{ count: number }[]>`
@@ -433,13 +430,14 @@ export async function loadDashboardOps(
         AND (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
         AND ${defaultFinding}`,
     sql<Record<string, unknown>[]>`
-      SELECT type, status, started_at, finished_at, error
+      SELECT type, status, started_at, finished_at
       FROM jobs
-      WHERE status = ANY(${THROUGHPUT_JOB_STATUSES as unknown as string[]})
+      WHERE status = ANY(${[...THROUGHPUT_JOB_STATUSES]})
         AND finished_at IS NOT NULL
         AND finished_at >= ${window.last7Start}
         AND finished_at <= ${window.now}
         AND (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)`,
+    loadAttemptFailures(projectId, window),
     sql<{ count: number }[]>`
       SELECT COUNT(*)::int AS count FROM jobs
       WHERE status = 'waiting_human'
@@ -486,8 +484,8 @@ export async function loadDashboardOps(
       status: asText(row.status),
       started_at: asIso(row.started_at),
       finished_at: asIso(row.finished_at),
-      error: typeof row.error === "string" ? row.error : null,
     })),
+    attemptFailures,
     waitingHuman: asCount(waitingHuman[0]?.count),
     globalCap: rules.maxGlobalJobs,
   });

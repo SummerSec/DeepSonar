@@ -207,7 +207,10 @@ function useSchedulerHealth() {
         setVersion(formatHealthVersion(health.version));
         setOpenSandbox(health.opensandbox ?? null);
       } catch (err) {
-        if (!cancelled && !isAbortError(err, signal)) setImages(null);
+        if (!cancelled && !isAbortError(err, signal)) {
+          setImages(null);
+          setOpenSandbox(null);
+        }
       }
     }, 5_000, { pauseWhenHidden: true });
   }, [me]);
@@ -306,7 +309,7 @@ export function AppShell() {
   const versionLabel = schedulerHealth.version ?? "—";
   const versionHref = githubReleaseUrlForVersion(schedulerHealth.version);
   const openSandboxLabel = formatHealthOpenSandbox(schedulerHealth.openSandbox);
-  const statusLabel = openSandboxLabel ? `${versionLabel} · ${openSandboxLabel}` : versionLabel;
+  const statusTitle = openSandboxLabel ? `${versionLabel} · ${openSandboxLabel}` : versionLabel;
   const versionMark = versionHref ? (
     <a
       href={versionHref}
@@ -319,9 +322,6 @@ export function AppShell() {
     </a>
   ) : versionLabel;
   const statusDegraded = healthOpenSandboxDegraded(schedulerHealth.openSandbox);
-  const statusTitle = schedulerHealth.openSandbox?.domain
-    ? `${statusLabel} · ${schedulerHealth.openSandbox.domain}`
-    : statusLabel;
   const [menuOpen, setMenuOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
   const menuOpenRef = useRef(menuOpen);
@@ -419,7 +419,7 @@ export function AppShell() {
     </aside>
 
     <header className="mobile-island" data-glass="regular"><div className="brand-lockup compact"><div className="brand-mark"><DeepSonarMark /></div><div className="brand-copy"><strong>DeepSonar</strong><span>深流循迹</span></div></div><button type="button" className="mobile-search" onClick={() => setCommandOpen(true)} aria-label="搜索与跳转"><Search size={17} trigger="auto" /></button><button type="button" className={`menu-trigger ${menuOpen ? "is-open" : ""}`} onClick={() => setMenuOpen((value) => !value)} aria-label={menuOpen ? "关闭导航" : "打开导航"} aria-expanded={menuOpen}><span /><span /></button></header>
-    <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen} inert={!menuOpen}><div className="mobile-menu-head">{picker}<button type="button" onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav projectId={projectId} onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器在线 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
+    <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen} inert={!menuOpen}><div className="mobile-menu-head">{picker}<button type="button" onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav projectId={projectId} onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
     {commandOpen && <CommandMenu projectId={projectId} onClose={() => setCommandOpen(false)} onNavigate={(to) => { navigate(to); setCommandOpen(false); }} />}
     <main id="main-content" className="app-stage">
       {notice && <section aria-label="运行环境准备进度" className="warmup-notice">

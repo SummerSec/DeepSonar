@@ -32,6 +32,7 @@ function makeOps(vulnology?: NonNullable<DashboardOps["findings"]["vulnology"]>)
       by_role: [],
       concurrency: { active: 0, waiting_human: 0, global_cap: null, utilization: null },
       failure_reasons: [],
+      manual_recovery: { manual_rerun: 0, recovered: 0, ratio: null },
     },
   };
 }

@@ -1,5 +1,6 @@
 import { Eye, FileCode } from "@phosphor-icons/react";
-import { useState, type ReactNode } from "react";
+import { useState, type ReactElement, type ReactNode } from "react";
+import { markdownFences } from "./markdown-fences";
 import { CopyMorphButton } from "./components/interactions/CopyMorphButton";
 
 /**
@@ -80,6 +81,7 @@ const HEADING_CLS: Record<number, string> = {
 
 export function MarkdownView({
   markdown,
+  sourceMarkdown = markdown,
   controls = true,
   className = "",
   editable = false,
@@ -88,8 +90,10 @@ export function MarkdownView({
   rows = 12,
   scrollable = true,
   headingAnchorPrefix,
+  headingSlots,
 }: {
   markdown: string;
+  sourceMarkdown?: string;
   controls?: boolean;
   className?: string;
   /** 可编辑时：工具栏为「渲染 / 编辑 / 复制」，编辑态为 textarea，与预览合并同一块 */
@@ -101,9 +105,12 @@ export function MarkdownView({
   scrollable?: boolean;
   /** 为 # ~ ### 标题生成稳定锚点 id，配合 ScrollSpyToc 联动高亮。 */
   headingAnchorPrefix?: string;
+  /** 标题行号从 0 开始，替换内容时保留目录锚点 */
+  headingSlots?: ReadonlyMap<number, ReactElement>;
 }) {
   const [mode, setMode] = useState<"rendered" | "source">(editable ? "source" : "rendered");
   const lines = markdown.split(/\r?\n/);
+  const fences = markdownFences(lines);
   const blocks: ReactNode[] = [];
   let i = 0;
   let key = 0;
@@ -113,14 +120,10 @@ export function MarkdownView({
     const line = lines[i];
 
     // 代码围栏
-    if (line.trimStart().startsWith("```")) {
-      const buf: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
-        buf.push(lines[i]);
-        i++;
-      }
-      i++; // 跳过收尾围栏
+    const end = fences.get(i);
+    if (end !== undefined) {
+      const buf = lines.slice(i + 1, end);
+      i = end + 1;
       blocks.push(
         <pre
           key={key++}
@@ -137,9 +140,10 @@ export function MarkdownView({
     if (h) {
       const level = h[1].length;
       const anchorId = headingAnchorPrefix && level <= 3 ? `${headingAnchorPrefix}-${headingIdx++}` : undefined;
+      const slot = headingSlots?.get(i);
       blocks.push(
-        <div key={key++} id={anchorId} className={`${HEADING_CLS[level]} scroll-mt-4`}>
-          {renderInline(h[2])}
+        <div key={slot?.key ?? key++} id={anchorId} className={`${slot ? "my-2" : HEADING_CLS[level]} scroll-mt-4`}>
+          {slot ?? renderInline(h[2])}
         </div>,
       );
       i++;
@@ -223,7 +227,7 @@ export function MarkdownView({
       });
       i += 2;
       const bodyRows: string[][] = [];
-      while (i < lines.length && lines[i].trim() !== "" && lines[i].includes("|")) {
+      while (i < lines.length && !fences.has(i) && lines[i].trim() !== "" && lines[i].includes("|")) {
         bodyRows.push(splitRow(lines[i]));
         i++;
       }
@@ -281,7 +285,8 @@ export function MarkdownView({
       i < lines.length &&
       lines[i].trim() !== "" &&
       !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) &&
-      !/^(#{1,4}\s|\s*[-*]\s|\s*\d+[.)]\s|\s*>\s?|\s*```|\s*(-{3,}|\*{3,})\s*$)/.test(lines[i])
+      !fences.has(i) &&
+      !/^(#{1,4}\s|\s*[-*]\s|\s*\d+[.)]\s|\s*>\s?|\s*(-{3,}|\*{3,})\s*$)/.test(lines[i])
     ) {
       buf.push(lines[i]);
       i++;
@@ -315,7 +320,7 @@ export function MarkdownView({
             <FileCode size={12} /> {editable ? "编辑" : "原文"}
           </button>
           <CopyMorphButton
-            text={markdown}
+            text={sourceMarkdown}
             label="复制"
             copiedLabel="已复制"
             ariaLabel="复制 Markdown 原文"
@@ -342,7 +347,7 @@ export function MarkdownView({
         />
       ) : (
         <pre className={`${scrollable ? "max-h-[65vh] overflow-auto" : "overflow-visible"} theme-input-surface whitespace-pre-wrap break-words rounded-xl p-4 font-mono text-[11px] leading-5 text-zinc-400 ring-1`}>
-          {markdown}
+          {sourceMarkdown}
         </pre>
       )}
     </div>

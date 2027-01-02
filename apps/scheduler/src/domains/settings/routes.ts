@@ -1,9 +1,12 @@
-import { SettingsPatchBody, GlobalSettingsPatchBody } from "../../settings-validation.js";
+import {
+  GlobalSettingsPatchBody, ProjectKnowledgeRetirementOverrideBody, ProjectKnowledgeRetirementPatch,
+  ProjectKnowledgeRetirementResponse, SettingsPatchBody,
+} from "../../settings-validation.js";
 export { parseConcurrencyRulesPatch } from "../../settings-validation.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { FindingProtocolConfig } from "@deepsonar/shared-types";
 import { z } from "zod";
-import { audit } from "../../audit.js";
+import { audit, recordDurableAudit, type AuditJsonObject } from "../../audit.js";
 import { projectCredentialProvider } from "../../credentials.js";
 import {
   globalRules,
@@ -12,6 +15,7 @@ import {
   scrubLeftoverRulesJson,
   stripFindingProtocolFromRules,
 } from "../../core.js";
+import { mergeRetirementRules, resolveRetirementPolicy } from "../project-knowledge/eligibility.js";
 import { PLATFORM_DEFAULT_AGENT_CLI } from "../role-runtime-snapshot/index.js";
 import {
   DEFAULT_RETENTION_DAYS,
@@ -45,6 +49,101 @@ export function projectJobQuotaPatchExceedsGlobal(
 }
 
 
+
+function inspectProjectRetirement(cfg: Record<string, unknown>) {
+  const value = cfg.knowledge_retirement;
+  if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
+    return {
+      snapshot: { invalid_structure: true }, overrides: {},
+      issue: {
+        status: "needs_repair", problems: ["invalid_structure"],
+        repair: '原配置不是对象。请提交 {"knowledge_retirement":null} 清空整项，再按需设置。',
+      },
+    };
+  }
+  // 先检查原始键：读侧合并会丢掉未知键，并可能用合法别名覆盖非法值。
+  const entries: [string, unknown][] = Object.entries(value ?? {});
+  const snapshot: Record<string, unknown> = {};
+  const overrides: Record<string, unknown> = {};
+  const problems: string[] = [];
+  for (const [key, field] of Object.entries(ProjectKnowledgeRetirementPatch.unwrap().shape)) {
+    const aliases = entries.filter(([name]) => name === key || name === `knowledge_retirement_${key}`);
+    if (!aliases.length) continue;
+    if (aliases.some(([, v]) => !field.safeParse(v).success)) {
+      snapshot[key] = "[非法值]";
+      problems.push(key);
+      continue;
+    }
+    const current = aliases[aliases.length - 1][1];
+    snapshot[key] = current;
+    if (current !== null) overrides[key] = current;
+  }
+  let repair = problems.length ? `请在 knowledge_retirement 中同时更正 ${problems.join("、")}，或将对应字段设为 null 继承全局。` : "";
+  if (entries.some(([name]) => !Object.hasOwn(ProjectKnowledgeRetirementOverrideBody.shape, name))) {
+    snapshot.unknown_keys = true;
+    problems.push("unknown_keys");
+    repair += "提交非空 knowledge_retirement 修改会移除全部未知键，保留未修改的合法字段；整项传 null 会清空全部覆盖。";
+  }
+  return {
+    snapshot: entries.length ? snapshot : null,
+    overrides: entries.length ? ProjectKnowledgeRetirementResponse.parse(overrides) : null,
+    issue: problems.length ? { status: "needs_repair", problems, repair } : undefined,
+  };
+}
+
+function projectRetirementSettings(cfg: Record<string, unknown>, global: Record<string, unknown>,
+  { snapshot, overrides, issue } = inspectProjectRetirement(cfg)) {
+  const merged = mergeRetirementRules(global, cfg);
+  const policy = resolveRetirementPolicy(merged);
+  // 来源按扫描器实际选中的值判定，诊断与审计则检查所有别名。
+  const source = (key: string, usesDefault: boolean) => {
+    if (!Object.hasOwn(snapshot ?? {}, key)) return usesDefault ? "system_default" : "global";
+    if (merged[`knowledge_retirement_${key}`] === null) return "project_null";
+    return usesDefault ? "project_invalid" : "project";
+  };
+  return {
+    knowledge_retirement: overrides,
+    knowledge_retirement_issue: issue,
+    effective_knowledge_retirement: {
+      idle_days: {
+        value: policy.idleDaysThreshold,
+        source: source("idle_days", merged.knowledge_retirement_idle_days !== policy.idleDaysThreshold),
+      },
+      negative_tasks: {
+        value: policy.negativeTasksThreshold,
+        source: source("negative_tasks", merged.knowledge_retirement_negative_tasks !== policy.negativeTasksThreshold),
+      },
+      enabled_at: {
+        value: policy.effectiveAt.at.toISOString(), provisional: policy.effectiveAt.provisional,
+        source: source("enabled_at", policy.effectiveAt.provisional),
+      },
+    },
+  };
+}
+
+function applyRetirementPatch(cfg: Record<string, unknown>, patch: z.infer<typeof ProjectKnowledgeRetirementPatch>) {
+  const { snapshot, issue } = inspectProjectRetirement(cfg);
+  if (patch === null) {
+    delete cfg.knowledge_retirement;
+    return snapshot;
+  }
+  if (!Object.keys(patch).length) return snapshot;
+  if (issue && issue.problems.some(key => key !== "unknown_keys" && !Object.hasOwn(patch, key))) {
+    throw new ProjectSettingsRejected(400, { error: issue.repair, knowledge_retirement_issue: issue });
+  }
+  // 仅显式修改策略才清理白名单外的存量键；空补丁和其他设置不触碰原记录。
+  const stored: Record<string, unknown> = Object.fromEntries(Object.entries(cfg.knowledge_retirement ?? {})
+    .filter(([name]) => Object.hasOwn(ProjectKnowledgeRetirementOverrideBody.shape, name)));
+  for (const [key, value] of Object.entries(patch)) {
+    // 只替换本次指定的字段，未触及的存量完整键和 null 原样保留。
+    delete stored[`knowledge_retirement_${key}`];
+    if (value === null) delete stored[key];
+    else stored[key] = value;
+  }
+  if (Object.keys(stored).length) cfg.knowledge_retirement = stored;
+  else delete cfg.knowledge_retirement;
+  return snapshot;
+}
 
 function projectAllowlistResponse(cfg: Record<string, unknown>) {
   const allowlist = parseProjectAgentAllowlist(cfg);
@@ -296,6 +395,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
         scrubStoredProjectImagePolicy(cfg);
       }
     }
+    const retirement = projectRetirementSettings(cfg, g?.rules_json ?? {});
     const globalProtocol = parseStoredFindingProtocolConfig(
       ((g?.rules_json ?? {}) as Record<string, unknown>).finding_protocol,
     );
@@ -308,6 +408,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
       effective_rules: await rulesForProject(sql, id),
       finding_protocol: projectProtocol ?? null,
       effective_finding_protocol: resolveFindingProtocol(globalProtocol, projectProtocol),
+      ...retirement,
       device_access_enabled: cfg.device_access_enabled === true,
       ...projectAllowlistResponse(cfg),
       active_jobs: Number(activeRow?.count ?? 0),
@@ -340,7 +441,10 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
         if (!p) throw new ProjectSettingsRejected(404, { error: "project not found" });
         const cfg = { ...((p.config_json ?? {}) as Record<string, unknown>) };
         const beforePassthrough = parseProjectAgentAllowlist(cfg).allow_model_catalog_passthrough;
-        const beforeQuota = ((cfg.rules as Record<string, unknown> | undefined)?.maxConcurrentJobs) ?? null;
+        const before: AuditJsonObject = {};
+        const after: AuditJsonObject = {
+          changed: Object.entries(body).filter(([, value]) => value !== undefined).map(([key]) => key),
+        };
         if (body.rules) {
           const currentRules = { ...((cfg.rules as Record<string, unknown>) ?? {}) };
           const nextRules = { ...currentRules, ...body.rules };
@@ -359,12 +463,17 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
                 });
               }
             }
+            before.maxConcurrentJobs = currentRules.maxConcurrentJobs ?? null;
+            after.maxConcurrentJobs = nextRules.maxConcurrentJobs ?? null;
           }
           cfg.rules = stripFindingProtocolFromRules(scrubLeftoverRulesJson(nextRules).rules);
         }
         if (body.finding_protocol !== undefined) {
           if (body.finding_protocol === null) delete cfg.finding_protocol;
           else cfg.finding_protocol = body.finding_protocol;
+        }
+        if (body.knowledge_retirement !== undefined) {
+          before.knowledge_retirement = applyRetirementPatch(cfg, body.knowledge_retirement);
         }
         if (body.device_access_enabled !== undefined) {
           // 默认关：null 清除。设备租约的发放前置就是这里的 opt-in。
@@ -415,32 +524,30 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
         } catch (error) {
           throw new ProjectSettingsRejected(400, { error: error instanceof Error ? error.message : "invalid finding protocol" });
         }
+        const inspection = inspectProjectRetirement(cfg);
+        const retirement = projectRetirementSettings(cfg, g?.rules_json ?? {}, inspection);
         await tx`UPDATE projects SET config_json = ${tx.json(cfg as never)} WHERE id = ${id}`;
         await scrubIgnoredProjectRoleConfigIdentity(tx, id);
+        if (body.knowledge_retirement !== undefined) {
+          after.knowledge_retirement = inspection.snapshot;
+          const cleared = Object.keys(before.knowledge_retirement ?? {}).filter(key => !Object.hasOwn(inspection.snapshot ?? {}, key));
+          if (cleared.length) after.knowledge_retirement_cleared = cleared;
+        }
+        const entry = {
+          action: "settings.project_update", resourceType: "project", resourceId: id, projectId: id,
+          before: Object.keys(before).length ? before : undefined, after,
+        };
+        if (body.knowledge_retirement !== undefined) await recordDurableAudit(req, entry, tx);
         await tx`SELECT pg_notify('deepsonar_jobs', 'project-settings-updated')`;
-        return { cfg, beforePassthrough, beforeQuota, projectProtocol, effectiveFindingProtocol };
+        return { cfg, beforePassthrough, projectProtocol, effectiveFindingProtocol, retirement, entry };
       });
     } catch (error) {
       if (error instanceof ProjectSettingsRejected) return reply.code(error.statusCode).send(error.body);
       throw error;
     }
-    const { cfg, beforePassthrough, beforeQuota, projectProtocol, effectiveFindingProtocol } = result;
-    // 项目级 rules 覆盖 / roles 启停都属配置修改
-    const afterQuota = Object.hasOwn(body.rules ?? {}, "maxConcurrentJobs")
-      ? ((cfg.rules as Record<string, unknown> | undefined)?.maxConcurrentJobs ?? null)
-      : undefined;
+    const { cfg, beforePassthrough, projectProtocol, effectiveFindingProtocol, retirement, entry } = result;
     const afterPassthrough = parseProjectAgentAllowlist(cfg).allow_model_catalog_passthrough;
-    await audit(req, {
-      action: "settings.project_update",
-      resourceType: "project",
-      resourceId: id,
-      projectId: id,
-      before: afterQuota === undefined ? undefined : { maxConcurrentJobs: beforeQuota ?? null },
-      after: {
-        changed: Object.keys(body).filter((k) => (body as Record<string, unknown>)[k] !== undefined),
-        ...(afterQuota === undefined ? {} : { maxConcurrentJobs: afterQuota }),
-      },
-    });
+    if (body.knowledge_retirement === undefined) await audit(req, entry);
     if (afterPassthrough && !beforePassthrough) {
       await audit(req, {
         action: "project.model_catalog_passthrough_enabled",
@@ -459,6 +566,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
       effective_rules: await rulesForProject(sql, id),
       finding_protocol: projectProtocol ?? null,
       effective_finding_protocol: effectiveFindingProtocol,
+      ...retirement,
       device_access_enabled: cfg.device_access_enabled === true,
       ...projectAllowlistResponse(cfg),
       active_jobs: Number(activeRow?.count ?? 0),

@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { piRpcSenderSource } from "./pi-rpc-chunking.js";
 import { PiRpcOutputCapture } from "./pi-rpc-output.js";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runRealAgent, redactRuntimeSecrets } from "./runtime-agent.js";
+import { runRealAgent, redactRuntimeSecrets, RUNTIME_STDERR_EVIDENCE_MAX_BYTES } from "./runtime-agent.js";
 import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-warnings.js";
 import { PiRpcDriver } from "./pi-rpc-driver.js";
 import type { RuntimeHost, RuntimeProcess, RuntimeProcessChunk } from "./runtime-host.js";
@@ -119,6 +121,165 @@ function host(factory: (index: number) => PiProcess, nonempty = true) {
   };
   return { runtime, processes };
 }
+
+const piRpc = { rpc_chunking: true, rpc_chunk_bytes: 65536, rpc_max_event_bytes: 8 * 1024 * 1024 };
+const stderrLimit = RUNTIME_STDERR_EVIDENCE_MAX_BYTES;
+const truncatedLine = "PI_RPC_SENDER_ERROR:PI_RPC_TRUNCATED_FRAME\n";
+
+test("#2107 证据截断后仍识别真实发送进程的跨块错误，不能按已接受完成结算", async () => {
+  // 子进程的最后一条日志没有换行，stdout 则在半帧处结束。
+  const sender = spawnSync(process.execPath, ["--input-type=module", "-e", piRpcSenderSource(piRpc), "sender", process.execPath, "-e",
+    `process.stderr.write('offline-secret' + 'x'.repeat(${stderrLimit + 4096})); process.stdout.write('{')`],
+  { encoding: "utf8", maxBuffer: 2 * stderrLimit, timeout: 10000 });
+  const exitCode = sender.status;
+  assert.equal(exitCode, 1);
+  assert.ok(sender.stderr.endsWith(`\n${truncatedLine}`));
+  const boundary = sender.stderr.length - truncatedLine.length;
+  const { runtime, processes } = host(() => new PiProcess((command, proc) => {
+    if (command.type === "get_state") return state(proc, command);
+    proc.queue.push({ type: "stderr", chunk: sender.stderr.slice(0, 5) }, { type: "stderr", chunk: sender.stderr.slice(5, boundary) });
+    turn(proc, command);
+    for (const chunk of sender.stderr.slice(boundary)) proc.queue.push({ type: "stderr", chunk });
+    proc.exitCode = exitCode;
+  }));
+  let captured = 0, truncations = 0;
+  const result = await runRealAgent(runtime, { provider: "pi", piRpc, env: {}, input: "合成输入", completionGate: () => true,
+    secretValues: ["offline-secret"], onEvent(event) {
+      if (event.type === "runtime.stderr.truncated") truncations++;
+      if (event.type !== "runtime.stderr") return;
+      const chunk = String(event.chunk);
+      assert.doesNotMatch(chunk, /offline-secret|PI_RPC_SENDER_ERROR/);
+      captured += Buffer.byteLength(chunk);
+    },
+  });
+  assert.equal(result.terminalOutcome, "failure");
+  assert.equal(result.error, "PI_RPC_TRUNCATED_FRAME");
+  assert.equal(result.runnerErrorSource, "process");
+  assert.equal(processes.length, 1);
+  assert.equal(captured, stderrLimit);
+  assert.equal(truncations, 1);
+});
+
+test("#2107 只认最后一个完整固定标记，忽略前后缀、未知码、未结束行和长行内的同名文本", async () => {
+  const noise = ["prefix ", truncatedLine, ` ${truncatedLine}`, "PI_RPC_SENDER_ERROR:PI_RPC_UNKNOWN\n",
+    "PI_RPC_SENDER_ERROR:PI_RPC_TRUNCATED_FRAME_EXTRA\n", "x".repeat(3000), truncatedLine, truncatedLine.trimEnd()];
+  for (const [chunks, exitCode, expected] of [
+    [noise, 1, undefined],
+    [[truncatedLine], 0, undefined],
+    [[truncatedLine, "PI_RPC_SENDER_ERROR:PI_RPC_MESSAGE_TOO_LARGE\r", "\n", ...noise], 1, "PI_RPC_MESSAGE_TOO_LARGE"],
+    [["PI_RPC_SENDER_ERROR:PI_RPC_SENDER_FAILED\nPI_RPC_SENDER_ERROR:PI_RPC_CHUNK_TOO_MANY_PARTS\n"], 1, "PI_RPC_CHUNK_TOO_MANY_PARTS"],
+    [["PI_RPC_SENDER_ERROR:PI_RPC_SENDER_FAILED\n", "z".repeat(4096)], 1, "PI_RPC_SENDER_FAILED"],
+  ] as const) {
+    const { runtime } = host(() => new PiProcess((command, proc) => {
+      if (command.type === "get_state") return state(proc, command);
+      turn(proc, command);
+      for (const chunk of chunks) proc.queue.push({ type: "stderr", chunk });
+      proc.exitCode = exitCode;
+    }));
+    const result = await runRealAgent(runtime, { provider: "pi", piRpc, env: {}, input: "合成输入", completionGate: () => true });
+    assert.equal(result.error, expected);
+    assert.equal(result.terminalOutcome, expected ? "failure" : "success");
+  }
+});
+
+test("#2107 恢复后重置错误和半行，但不重置证据预算", async () => {
+  for (const fatal of [false, true]) {
+    const { runtime, processes } = host(index => new PiProcess((command, proc) => {
+      if (command.type === "get_state") return state(proc, command);
+      if (!index) {
+        proc.queue.push({ type: "stderr", chunk: "x".repeat(stderrLimit + 1) + "\n" + truncatedLine + "PI_RPC_SENDER_" });
+        return turn(proc, command, "HTTP 503 upstream unavailable");
+      }
+      turn(proc, command);
+      proc.queue.push({ type: "stderr", chunk: fatal ? truncatedLine : "ERROR:PI_RPC_TRUNCATED_FRAME\n" });
+      proc.exitCode = 1;
+    }));
+    let captured = 0;
+    const result = await runRealAgent(runtime, { provider: "pi", piRpc, env: {}, input: "合成输入",
+      onEvent(event) { if (event.type === "runtime.stderr") captured += Buffer.byteLength(String(event.chunk)); },
+    });
+    assert.equal(processes.length, 2);
+    assert.equal(captured, stderrLimit);
+    assert.equal(result.error, fatal ? "PI_RPC_TRUNCATED_FRAME" : undefined);
+    assert.equal(result.terminalOutcome, fatal ? "failure" : "success");
+  }
+});
+
+for (const full of [false, true]) test(`#2107 发送端致命截断优先于可恢复网络错误，不重开会话或重发输入（证据${full ? "截断" : "完整"}）`, async () => {
+  const { runtime, processes } = host(index => new PiProcess((command, proc) => {
+    if (command.type === "get_state") return state(proc, command);
+    if (index) return turn(proc, command);
+    proc.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+    proc.emit({ type: "agent_start" });
+    const network = "\nnetwork error: ECONNRESET\n";
+    const before = full ? "x".repeat(stderrLimit - network.length) + network + "more\n" : network;
+    proc.queue.push({ type: "stderr", chunk: before }, { type: "stderr", chunk: truncatedLine });
+    proc.exitCode = 1;
+    proc.ended = true;
+  }));
+  const events: unknown[] = [];
+  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "合成输入", piRpc,
+    onEvent(event) { events.push(event.type); },
+  });
+  assert.equal(result.error, "PI_RPC_TRUNCATED_FRAME");
+  assert.equal(result.runnerErrorSource, "process");
+  assert.equal(events.includes("runtime.stderr.truncated"), full);
+  assert.equal(events.includes("run.retrying"), false);
+  assert.equal(processes.length, 1);
+  assert.equal(processes[0]!.commands.filter(command => command.type === "prompt").length, 1);
+});
+
+test("#2107 分片尾帧复用 #2198 的原消息核验，已受理完成也不能吞掉失败", async () => {
+  const limit = 1024 * 1024;
+  const chunkBytes = limit / 2;
+  const messages = [
+    { role: "toolResult", content: [{ type: "text", text: "a".repeat(chunkBytes) }] },
+    { role: "toolResult", content: [{ type: "text", text: "b".repeat(chunkBytes) }] },
+    { role: "assistant", content: [{ type: "text", text: "完成" }], stopReason: "stop" },
+  ];
+  for (const [scenario, failure] of [
+    ["正常", undefined], ["调换顺序", "PI_RPC_MESSAGE_TOO_LARGE"], ["缺片", "PI_RPC_CHUNK_INCOMPLETE"],
+    ["关闭", "PI_RPC_CHUNK_DISABLED"], ["退出失败", "137"], ["未知事件", "PI_RPC_UNEXPECTED_EVENT"],
+    ["退出截断", "PI_RPC_TRUNCATED_FRAME"],
+  ] as const) {
+    const { runtime } = host(() => new PiProcess((command, proc) => {
+      if (command.type === "get_state") return state(proc, command);
+      proc.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+      proc.emit({ type: "agent_start" });
+      // #2198 真实失败反例：结构化完成拒绝后收到信号退出，不能按普通拒绝结算。
+      const turnMessages = scenario === "退出失败" ? [...messages.slice(0, -1),
+        { role: "assistant", stopReason: "error", errorMessage: "COMPLETION_ALREADY_ACCEPTED", content: [] }] : messages;
+      for (const message of turnMessages) proc.emit({ type: "message_end", message });
+      const payload = Buffer.from(JSON.stringify({ type: scenario === "未知事件" ? "other" : "agent_end",
+        messages: scenario === "调换顺序" ? [...turnMessages].reverse() : turnMessages, willRetry: false }));
+      const total = Math.ceil(payload.length / chunkBytes);
+      for (let seq = 1; seq <= total; seq++) {
+        if (scenario === "缺片" && seq === total) { proc.ended = true; return; }
+        proc.emit({ type: "chunk", id: "end", seq, total, data: payload.subarray((seq - 1) * chunkBytes, seq * chunkBytes).toString("base64") });
+      }
+      proc.exitCode = scenario === "退出失败" ? 137 : 0;
+      proc.emit({ type: "agent_settled", aborted: false });
+      if (scenario === "退出截断") {
+        proc.exitCode = 1;
+        proc.queue.push({ type: "stderr", chunk: "PI_RPC_SENDER_ERROR:PI_RPC_TRUNCATED_FRAME\n" });
+      }
+    }));
+    const deduplicated: unknown[] = [];
+    const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "合成会话", completionGate: () => true,
+      piRpc: { rpc_chunking: scenario !== "关闭", rpc_chunk_bytes: chunkBytes, rpc_max_event_bytes: limit },
+      onEvent(event) { if (event.code === "pi_rpc_agent_end_deduplicated") deduplicated.push(event.original_bytes); },
+    });
+    if (failure) {
+      assert.ok(result.error?.includes(failure), `${scenario}: ${result.error}`);
+      assert.equal(result.runnerErrorSource, "process");
+    } else {
+      assert.equal(result.error, undefined);
+      assert.equal(result.terminalOutcome, "success");
+      assert.equal(result.text, "完成");
+      assert.equal(deduplicated.length, 1);
+    }
+  }
+});
 
 test("只读原生断点必须先校验，模型瞬时失败不得再次启动后继", async () => {
   const id = "1a971a18-b36f-4ce3-817d-91df1621f2ee";

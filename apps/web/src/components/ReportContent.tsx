@@ -6,7 +6,9 @@ import {
   disposedFindingLabel,
   formatCurrentDispositionLabel,
   projectTaskReportBody,
+  type ReportDetail,
 } from "../report-body-attention";
+import type { ReportMetadata } from "../report-projection-data";
 import { formatTime } from "../ui";
 import { CopyMorphButton } from "./interactions/CopyMorphButton";
 import { SlidingTabPill } from "./interactions/ActionPrimitives";
@@ -66,6 +68,7 @@ export function ReportContent({
   hasOpenUI = false,
   openuiSourceKind: _openuiSourceKind = null,
   reportKind,
+  taskReport,
   snapshotAt = null,
   findingDispositions,
   onOpenFinding,
@@ -75,6 +78,7 @@ export function ReportContent({
   scrollContainer?: HTMLElement | null;
   hasOpenUI?: boolean;
   openuiSourceKind?: "agent" | "deterministic" | null;
+  taskReport?: ReportMetadata;
   reportKind?: "task_report" | "finding_report";
   snapshotAt?: string | null;
   findingDispositions?: ReadonlyMap<string, string | null | undefined>;
@@ -89,6 +93,7 @@ export function ReportContent({
       scrollContainer={scrollContainer}
       hasOpenUI={hasOpenUI}
       reportKind={reportKind}
+      taskReport={taskReport?.id === reportId ? taskReport : undefined}
       snapshotAt={snapshotAt}
       findingDispositions={findingDispositions}
       onOpenFinding={onOpenFinding}
@@ -129,11 +134,31 @@ function ReportCitations({ reportId }: { reportId: string }) {
   );
 }
 
+function ReportDetailToggle({ title, note, json }: ReportDetail) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="attn-bucket">
+      <button type="button" className="attn-bucket-toggle min-h-11 !-outline-offset-4" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown size={14} trigger="none" /> : <ChevronRight size={14} trigger="none" />}
+        <span className="attn-bucket-title">{title}</span>
+        <span className="attn-bucket-hint">原始 JSON</span>
+      </button>
+      {open && (
+        <div className="attn-bucket-body">
+          {note && <p className="mb-2 text-[13px]">{note}</p>}
+          <pre tabIndex={0} aria-label={`${title}原始 JSON`} className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed">{json}</pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ReportBody({
   reportId,
   scrollContainer,
   hasOpenUI,
   reportKind,
+  taskReport,
   snapshotAt,
   findingDispositions,
   onOpenFinding,
@@ -142,6 +167,7 @@ function ReportBody({
   reportId: string;
   scrollContainer?: HTMLElement | null;
   hasOpenUI: boolean;
+  taskReport?: ReportMetadata;
   reportKind?: "task_report" | "finding_report";
   snapshotAt?: string | null;
   findingDispositions?: ReadonlyMap<string, string | null | undefined>;
@@ -190,26 +216,28 @@ function ReportBody({
   }, [reportId, hasOpenUI, openuiRetry]);
 
   const projection = useMemo(
-    () => (reportKind === "task_report" && markdown !== null ? projectTaskReportBody(markdown, findingDispositions) : null),
-    [reportKind, markdown, findingDispositions],
+    () => (reportKind === "task_report" && markdown !== null ? projectTaskReportBody(markdown, findingDispositions, taskReport) : null),
+    [reportKind, markdown, findingDispositions, taskReport],
   );
   const canFocusMarkdown = Boolean(projection?.hasFoldedContent);
   const isFocused = canFocusMarkdown && attnMode === "focus";
-  const displayedMarkdown = isFocused ? projection!.primaryMarkdown : (markdown ?? "");
+  const displayedMarkdown = attnMode === "focus" && projection ? projection.primaryMarkdown : (markdown ?? "");
+  const headingSlots = isFocused && projection
+    ? new Map(projection.details.map((detail) => [detail.line, <ReportDetailToggle key={detail.id} {...detail} />]))
+    : undefined;
+
+  const foldedParts = projection?.details.map((detail) => detail.title) ?? [];
+  if (projection && projection.disposedFindings.length > 0) {
+    foldedParts.push(
+      projection.disposedFindings.length !== projection.disposedUniqueCount
+        ? `当前已人工处置 ${projection.disposedUniqueCount} 个唯一漏洞（${projection.disposedFindings.length} 条记录）`
+        : `当前已人工处置 ${projection.disposedUniqueCount} 条`,
+    );
+  }
+  if (projection?.historicalAppendix.length) foldedParts.push(`历史附注 ${projection.historicalAppendix.length} 节`);
 
   const renderMarkdownAttentionBar = () => {
     if (!canFocusMarkdown || !projection) return null;
-    const foldedParts: string[] = [];
-    if (projection.disposedFindings.length > 0) {
-      foldedParts.push(
-        projection.disposedFindings.length !== projection.disposedUniqueCount
-          ? `当前已人工处置 ${projection.disposedUniqueCount} 个唯一漏洞（${projection.disposedFindings.length} 条记录）`
-          : `当前已人工处置 ${projection.disposedUniqueCount} 条`,
-      );
-    }
-    if (projection.historicalAppendix.length > 0) {
-      foldedParts.push(`历史附注 ${projection.historicalAppendix.length} 节`);
-    }
     return (
       <div className="rpt-body-attn-bar" role="region" aria-label="报告正文视图">
         <div className="ds-segmented" role="group" aria-label="正文聚焦模式">
@@ -232,9 +260,8 @@ function ReportBody({
         </div>
         <div className="rpt-body-attn-summary">
           <span>
-            {snapshotAt
-              ? `正文为 ${formatTime(snapshotAt)} 冻结的历史快照；当前人工处置状态按最新记录折叠，原始 Markdown 与导出不变。`
-              : "正文为冻结的历史快照；当前人工处置状态按最新记录折叠，原始 Markdown 与导出不变。"}
+            正文为{snapshotAt ? ` ${formatTime(snapshotAt)} ` : ""}冻结的历史快照。
+            {projection.disposedFindings.length > 0 && "当前人工处置状态按最新记录折叠。"}
           </span>
           {isFocused && foldedParts.length > 0 && (
             <span className="rpt-body-attn-muted">默认已收起：{foldedParts.join(" · ")}</span>
@@ -329,7 +356,7 @@ function ReportBody({
       return (
         <div className="flex min-w-0 flex-col gap-3">
           {renderMarkdownAttentionBar()}
-          <MarkdownView markdown={displayedMarkdown} scrollable={false} />
+          <MarkdownView markdown={displayedMarkdown} sourceMarkdown={markdown} scrollable={false} headingSlots={headingSlots} />
           {renderFoldedBodyBuckets()}
         </div>
       );
@@ -342,7 +369,7 @@ function ReportBody({
         <div className="flex min-w-0 flex-col gap-5 lg:flex-row lg:items-start">
           <div className="openui-report-card min-w-0 flex-1 rounded-[24px] border px-5 py-5 sm:px-8 sm:py-7">
             <div className="lg:hidden">{toc}</div>
-            <MarkdownView markdown={displayedMarkdown} scrollable={false} headingAnchorPrefix={anchorPrefix} />
+            <MarkdownView markdown={displayedMarkdown} sourceMarkdown={markdown} scrollable={false} headingAnchorPrefix={anchorPrefix} headingSlots={headingSlots} />
           </div>
           {toc}
         </div>
@@ -396,43 +423,34 @@ function ReportBody({
 
       {mode === "interactive" && (
         <div className="flex min-w-0 flex-col gap-3">
-          {reportKind === "task_report" && (
-            <div className="rpt-body-attn-bar" role="note" aria-label="交互式报告视图范围">
-              <div className="rpt-body-attn-summary">
-                <span>交互式报告保持完整快照视图；按当前人工处置折叠仅作用于 Markdown 正文视图。</span>
-              </div>
-              {canFocusMarkdown && (
-                <button
-                  type="button"
-                  className="ds-chip-btn"
-                  onClick={() => setMode("markdown")}
-                >
-                  切换到 Markdown 聚焦视图
-                </button>
-              )}
-            </div>
-          )}
           {openuiError ? (
             <div className="flex min-w-0 flex-col gap-3">
               <div className="ds-attachment-alert flex flex-wrap items-center gap-2" role="alert">
-                <span>{openuiError.message} 已可切换或查看 Markdown 原文。</span>
+                <span>{openuiError.message} 已切换到 Markdown 正文。</span>
                 {openuiError.action === "retry" && (
                   <button type="button" className="ds-chip-btn" onClick={() => setOpenuiRetry((n) => n + 1)}>
                     重试加载交互视图
                   </button>
                 )}
-                <button type="button" className="ds-chip-btn" onClick={() => setMode("markdown")}>
-                  查看 Markdown 原文
-                </button>
               </div>
-              {markdown !== null && <MarkdownView markdown={markdown} scrollable={false} />}
+              {renderMarkdownPane()}
             </div>
           ) : openui === null ? (
             <p className="ds-field-hint" role="status">正在加载交互报告…</p>
           ) : (
             <OpenUIReportRenderer
               source={openui}
-              fallbackMarkdown={markdown}
+              fallbackMarkdown={renderMarkdownPane()}
+              header={canFocusMarkdown && (
+                <div className="rpt-body-attn-bar" role="note" aria-label="交互式报告视图范围">
+                  <div className="rpt-body-attn-summary">
+                    <span>交互式报告显示完整快照。聚焦正文默认收起：{foldedParts.join(" · ")}</span>
+                  </div>
+                  <button type="button" className="ds-chip-btn" onClick={() => { setAttnMode("focus"); setMode("markdown"); }}>
+                    切换到 Markdown 聚焦视图
+                  </button>
+                </div>
+              )}
               onOpenFinding={onOpenFinding}
               onOpenFact={onOpenFact}
             />
