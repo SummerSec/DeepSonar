@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
+import { inspectDockerSecurity } from "./opensandbox-security.fixture.js";
 import { OpenSandboxRunner, type OpenSandboxClient } from "@deepsonar/runtime-sandbox";
 
 const databaseUrl = process.env.TEST_DATABASE_URL?.trim();
@@ -53,7 +54,7 @@ test("provision diagnostics commit before cleanup and read back only through the
     let alive = true, destroys = 0, observedBeforeDestroy = false;
     let diagnosticFailure: unknown, cleanupReadFailure: unknown;
     const client = {
-      create: async () => ({ id: "fixture-provision-sandbox", run: async () => ({ exitCode: 1, stdout: "", stderr: "synthetic-secret" }),
+      create: async () => ({ id: "fixture-provision-sandbox", inspectSecurity: inspectDockerSecurity, run: async () => ({ exitCode: 1, stdout: "", stderr: "synthetic-secret" }),
         runAsync: async () => { throw new Error("not used"); }, writeFile: async () => {}, readFile: async () => Buffer.alloc(0),
         getState: async () => "Running", kill: async () => {}, close: async () => {} }),
       connect: async () => undefined,

@@ -55,6 +55,7 @@ async function createRealRunner(): Promise<SandboxRunner> {
   const client: OpenSandboxClient = config.runtime.openSandbox.kubernetes
     ? createSdkOpenSandboxClient({
       domain: config.runtime.openSandbox.domain,
+      securityBackend: "kubernetes",
       apiKey: config.runtime.openSandbox.apiKey,
       protocol: config.runtime.openSandbox.protocol,
       useServerProxy: true,

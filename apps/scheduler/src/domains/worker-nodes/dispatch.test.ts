@@ -8,6 +8,7 @@ import {
   type OpenSandboxCreateInput,
   type OpenSandboxSession,
 } from "@deepsonar/runtime-sandbox";
+import { inspectDockerSecurity } from "../../opensandbox-security.fixture.js";
 import { createPlacement } from "./placement.js";
 import { createWorkerPlaneOpenSandboxClient } from "./multiplex-client.js";
 import {
@@ -87,6 +88,7 @@ test("worker plane round-robins remote nodes and pins sandbox traffic to server-
   const client: OpenSandboxClient = createWorkerPlaneOpenSandboxClient({
     createClient(connection) {
       assert.equal(connection.useServerProxy, true);
+      assert.equal(connection.securityBackend, undefined);
       seen.push(connection.domain);
       return {
         create: async () => fakeSession(`sb-${connection.domain}`),
@@ -121,6 +123,7 @@ test("single local worker remains the only dispatch target", async () => {
   const client = createWorkerPlaneOpenSandboxClient({
     createClient(connection) {
       assert.equal(connection.domain, "local.example:8080");
+      assert.equal(connection.securityBackend, "docker");
       assert.equal(connection.useServerProxy, true);
       return {
         create: async () => fakeSession("local-sb"),
@@ -260,6 +263,7 @@ test("destroy refreshes cached clients when the owner endpoint or key changes", 
 function contractSession(id: string): OpenSandboxSession {
   return {
     ...fakeSession(id),
+    inspectSecurity: inspectDockerSecurity,
     async run(command) {
       if (command.includes("tool-manifest.json") && command.includes("cat ")) {
         return { exitCode: 0, stdout: JSON.stringify({ contract: "deepsonar.runtime/v1" }), stderr: "" };

@@ -7,6 +7,7 @@ import {
   type OpenSandboxRunOptions,
   type OpenSandboxSession,
 } from "./opensandbox.js";
+import { kubernetesSecurity } from "./opensandbox-session.fixture.js";
 import { RuntimeImageContractError } from "./runtime-shared.js";
 import { SHARED_ASSETS_PUBLISHED_SUBDIR } from "./shared-assets-on-demand-volume.js";
 
@@ -27,6 +28,7 @@ const sharedProvisionInput = {
 function fakeSession(id = "sbx-1"): OpenSandboxSession {
   return {
     id,
+    inspectSecurity: async () => kubernetesSecurity(id),
     async run(command: string, _options?: OpenSandboxRunOptions) {
       if (command.includes("tool-manifest.json") && command.includes("cat ")) {
         return { exitCode: 0, stdout: JSON.stringify({ contract: "deepsonar.runtime/v1" }), stderr: "" };

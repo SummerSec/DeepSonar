@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { dockerSecurity } from "./opensandbox-session.fixture.js";
 import type { ProvisionInput } from "./index.js";
 import {
   OpenSandboxRunner,
@@ -67,6 +68,7 @@ function createFakePoolClient(options?: {
       });
       const session: OpenSandboxSession = {
         id,
+        inspectSecurity: async () => dockerSecurity(id),
         async run(command) {
           if (command.includes("tool-manifest.json")) return { exitCode: 0, stdout: '{"contract":"deepsonar.runtime/v1"}', stderr: "" };
           if (command === "true") {
@@ -344,6 +346,7 @@ test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 仍
   let releaseRebind!: () => void;
   const warmSession: OpenSandboxSession = {
     id: "warm-cancel-1",
+    async inspectSecurity() { return dockerSecurity(this.id); },
     async run() { return { exitCode: 0, stdout: JSON.stringify({ contract: "deepsonar.runtime/v1" }), stderr: "" }; },
     async runAsync() { throw new Error("unused"); },
     async writeFile() {},
@@ -553,6 +556,7 @@ test("缺陷 3：按 workerMaxSandboxes 限顶预热池总容量，满容 LRU �
       activeLeases.add(id);
       return {
         id,
+        inspectSecurity: async () => dockerSecurity(id),
         async run(cmd) {
           if (cmd.includes("tool-manifest.json") && cmd.includes("cat ")) {
             return { exitCode: 0, stdout: manifestBody, stderr: "" };
@@ -639,6 +643,7 @@ test("WorkerPlaneNoCapacityError 与 onExternalCreateStart 围栏在冷创建、
   const manifestBody = JSON.stringify({ contract: "deepsonar.runtime/v1" });
   const makeSession = (id: string): OpenSandboxSession => ({
     id,
+    inspectSecurity: async () => dockerSecurity(id),
     async run(cmd) {
       if (cmd.includes("tool-manifest.json") && cmd.includes("cat ")) {
         return { exitCode: 0, stdout: manifestBody, stderr: "" };

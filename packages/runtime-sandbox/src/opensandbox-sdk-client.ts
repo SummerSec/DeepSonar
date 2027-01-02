@@ -12,6 +12,7 @@ import {
   SandboxManager,
 } from "@alibaba-group/opensandbox";
 import { WebSocket as UndiciWebSocket } from "undici";
+import { readOpenSandboxSecurity } from "./opensandbox-security.js";
 import { DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS, type OpenSandboxClient, type OpenSandboxConnection, type OpenSandboxCreateInput, type OpenSandboxSession } from "./opensandbox.js";
 import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, OPENSANDBOX_SDK_VERSION, assertOpenSandboxSdkVersion } from "./opensandbox-version.js";
 import { openOpenSandboxPtyWithConnectRetry } from "./opensandbox-pty.js";
@@ -315,6 +316,10 @@ function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenS
 
   return {
     id: sandbox.id,
+    async inspectSecurity(backend) {
+      if (connection.securityBackend !== backend) return undefined;
+      return readOpenSandboxSecurity(sandbox.id, backend);
+    },
     async run(command, options) {
       let cmd = command;
       if (options?.stdin) {

@@ -20,6 +20,7 @@ import {
   parseToolManifest,
 } from "./runtime-shared.js";
 import { docker } from "./runtime-docker.js";
+import { openSandboxDockerContainerName, securityViolation, type SecurityBackend } from "./opensandbox-security.js";
 import {
   OnDemandVolumeAdmissionError,
   SHARED_ASSETS_HOST_META_SUBDIR,
@@ -69,6 +70,8 @@ export interface OpenSandboxConnection {
   protocol?: "http" | "https";
   useServerProxy?: boolean;
   pin?: OpenSandboxPin;
+  /** 仅可信宿主指定可直接读取的后端；远端 Worker 不得借用本机引擎。 */
+  securityBackend?: SecurityBackend;
 }
 
 /**
@@ -156,6 +159,8 @@ export interface OpenSandboxSession {
   id: string;
   /** 仅由 Worker 平面设置；远端使用预绑定网关，不得操作本机 Docker。 */
   remoteGatewayIp?: string;
+  /** 仅供宿主准入。未提供实际配置的会话不能交付。 */
+  inspectSecurity?(backend: SecurityBackend): Promise<unknown>;
   run(command: string, options?: OpenSandboxRunOptions): Promise<{
     exitCode: number;
     stdout: string;
@@ -766,9 +771,7 @@ export type OpenSandboxGatewayBinder = (input: {
   signal?: AbortSignal;
 }) => Promise<{ hostname: string; ip: string }>;
 
-export function openSandboxDockerContainerName(sandboxId: string): string {
-  return `sandbox-${sandboxId}`;
-}
+export { openSandboxDockerContainerName };
 
 export function gatewayHostsDockerExecArgs(
   container: string,
@@ -899,7 +902,7 @@ export interface OpenSandboxRunnerOptions {
   /**
    * Kubernetes ResourceName 不接受 Docker 专有的 `pids`。
    * 仍要求冻结 pidsLimit；只是不要写进 Pod resources。
-   * Per-call `ProvisionInput.kubernetesResources` 优先。
+   * 后端由宿主固定，单次请求不能切换隔离例外。
    */
   kubernetesResources?: boolean;
   /** Docker 路径：create 前校验 Scheduler 已准备的 labeled volume，避免引擎自动建空卷。 */
@@ -1000,6 +1003,35 @@ export function describeProvisionFailure(error: unknown, stage: ProvisionFailure
       timeout: /timed?\s*out|timeout|\bETIMEDOUT\b/i.test(text) } };
 }
 
+async function reportProvisionFailure(input: ProvisionInput, diagnostic: ProvisionFailureDiagnostic): Promise<void> {
+  try {
+    await input.onFailure?.(diagnostic);
+  } catch {
+    console.error("[opensandbox] provision failure diagnostic persistence failed");
+  }
+}
+
+class OpenSandboxSecurityError extends Error {}
+
+/** 只处理本次创建或独占移交的句柄，先记诊断，再定向回收。 */
+export async function admitOpenSandboxSession(client: OpenSandboxClient, session: OpenSandboxSession, input: ProvisionInput): Promise<void> {
+  const backend = input.kubernetesResources ? "kubernetes" : "docker";
+  const id = session.id;
+  const validId = typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(id);
+  const reason = validId ? await securityViolation(session, backend) : "identity";
+  if (!reason) return;
+
+  const error = new OpenSandboxSecurityError(`OPENSANDBOX_SECURITY_REJECTED: ${backend} ${reason}`);
+  await reportProvisionFailure(input, describeProvisionFailure(error, "runtime_contract", true, input.signal?.aborted === true));
+  let failed = !validId;
+  try { if (validId) await session.kill(); } catch { failed = true; }
+  try { await session.close(); } catch { failed = true; }
+  // Worker 必须经持久租约的属主确认销毁才可释放槽位。
+  try { if (validId) await client.destroy?.(id); } catch { failed = true; }
+  if (failed) error.message += "; cleanup_failed";
+  throw error;
+}
+
 export class OpenSandboxRunner implements SandboxRunner {
   readonly supportsExternalCreateFence = true;
   private readonly sessions = new Map<string, OpenSandboxSession>();
@@ -1014,7 +1046,10 @@ export class OpenSandboxRunner implements SandboxRunner {
 
   async provision(input: ProvisionInput): Promise<RunHandle> {
     if (input.signal?.aborted) throw new Error("provision 已取消");
-    const kubernetes = input.kubernetesResources ?? this.options.kubernetesResources;
+    const kubernetes = this.options.kubernetesResources ?? false;
+    if (input.kubernetesResources !== undefined && input.kubernetesResources !== kubernetes) {
+      throw new Error("OPENSANDBOX_BACKEND_MISMATCH");
+    }
     const snapshotMounts = input.workspaceSnapshotMounts ?? [];
     if (snapshotMounts.length > 0 && kubernetes) {
       throw new RuntimeImageContractError("workspace_snapshot_runtime_unsupported: 只读工作区快照仅支持 local-docker 模式");
@@ -1096,6 +1131,7 @@ export class OpenSandboxRunner implements SandboxRunner {
             throw createError;
           }
         }
+        await admitOpenSandboxSession(this.client, session, resolvedInput);
       }
       if (input.signal?.aborted) throw new Error("provision 已取消");
       // 冷创建拿到业务槽位后才补池，避免异步换桶与本次创建争用同一租约。
@@ -1271,13 +1307,10 @@ export class OpenSandboxRunner implements SandboxRunner {
       }
       return { sandboxId: live.id };
     } catch (error) {
+      // 权限拒绝已按创建句柄清理，不得再扫描同标签资源。
+      if (error instanceof OpenSandboxSecurityError) throw error;
       const diagnostic = describeProvisionFailure(error, stage, Boolean(session), input.signal?.aborted === true);
-      try {
-        await input.onFailure?.(diagnostic);
-      } catch {
-        // A failed diagnostic must not mask the original failure or retain credential-bearing resources.
-        console.error("[opensandbox] provision failure diagnostic persistence failed");
-      }
+      await reportProvisionFailure(input, diagnostic);
       if (session) {
         await this.destroyResource({ resourceId: session.id, jobId: input.jobId, attemptId: input.attemptId }).catch((err) => warnSwallowedError("opensandbox", "cleanup_failed_provision_session", err, { jobId: input.jobId, attemptId: input.attemptId }));
       }

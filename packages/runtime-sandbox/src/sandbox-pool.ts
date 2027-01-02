@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ProvisionInput } from "./index.js";
 import {
+  admitOpenSandboxSession,
   mapOpenSandboxCreateInput,
   requireOpenSandboxLimits,
   type OpenSandboxClient,
@@ -397,8 +398,16 @@ export class CleanSandboxPool {
       queue.shift();
       if (queue.length === 0) this.buckets.delete(spec.bucketKey);
 
-      const reusable = !input.signal?.aborted && !this.closed && head.expiresAt > this.now()
-        && await this.probeHealthy(head.session, input);
+      const eligible = !input.signal?.aborted && !this.closed && head.expiresAt > this.now();
+      if (eligible) {
+        try {
+          await admitOpenSandboxSession(this.client, head.session, input);
+        } catch (error) {
+          this.completeHandoff(head.session.id);
+          throw error;
+        }
+      }
+      const reusable = eligible && await this.probeHealthy(head.session, input);
       if (!reusable || input.signal?.aborted || this.closed) {
         this.onEvent?.("evict");
         // 领取时已将该槽计作可用，冷创建前必须等销毁及租约释放结束。
@@ -645,7 +654,9 @@ export class CleanSandboxPool {
         if (this.closed || this.hasInvalidationAdvanced(spec.image, epochSnapshot)) {
           return;
         }
-        session = await this.client.create(createInput);
+        const created = await this.client.create(createInput);
+        await admitOpenSandboxSession(this.client, created, spec.createTemplate);
+        session = created;
         const currentBucket = this.buckets.get(spec.bucketKey) ?? [];
         if (
           this.closed

@@ -14,7 +14,7 @@ const execFileP = promisify(execFile);
 
 export type KubectlExec = (args: string[]) => Promise<string>;
 
-function defaultKubectl(kubeconfig: string): KubectlExec {
+export function defaultKubectl(kubeconfig: string): KubectlExec {
   return async (args) => {
     const { stdout } = await execFileP("kubectl", args, {
       env: { ...process.env, KUBECONFIG: kubeconfig },

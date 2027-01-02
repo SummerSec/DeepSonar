@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { inspectDockerSecurity } from "../../opensandbox-security.fixture.js";
 import type { WorkerJob } from "../../dispatch-worker-capacity.js";
 import { CleanSandboxPool, OpenSandboxRunner, WorkerPlaneNoCapacityError, type OpenSandboxClient, type OpenSandboxCreateInput, type ProvisionInput } from "@deepsonar/runtime-sandbox";
 
@@ -20,6 +21,7 @@ function sandboxTransport(domain: string, creates: OpenSandboxCreateInput[], com
       live.set(id, { jobId: input.metadata["deepsonar.job"]!, attemptId: input.metadata["deepsonar.attempt"]! });
       return {
         id,
+        inspectSecurity: inspectDockerSecurity,
         async run(command) {
           commands.push(command);
           if (command.includes("tool-manifest.json")) return { exitCode: 0, stdout: '{"contract":"deepsonar.runtime/v1"}', stderr: "" };

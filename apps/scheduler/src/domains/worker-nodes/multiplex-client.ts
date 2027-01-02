@@ -51,6 +51,7 @@ function connectionOf(
   if (!apiKey) return null;
   return {
     domain: node.endpoint,
+    securityBackend: node.kind === "local" ? "docker" : undefined,
     apiKey,
     protocol: node.protocol,
     useServerProxy: true,
@@ -74,7 +75,7 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
     const connection = connectionOf(node, apiKeyOf);
     if (!connection) return null;
     const cached = clients.get(node.id);
-    if (cached && cached.connection.domain === connection.domain
+    if (cached && cached.connection.securityBackend === connection.securityBackend && cached.connection.domain === connection.domain
       && cached.connection.protocol === connection.protocol && cached.connection.apiKey === connection.apiKey) return cached.client;
     const created = options.createClient(connection);
     clients.set(node.id, { connection, client: created });

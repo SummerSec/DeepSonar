@@ -6,6 +6,27 @@ import {
   type OpenSandboxSession,
 } from "./opensandbox.js";
 
+export function dockerSecurity(id: string) {
+  return {
+    Name: `/sandbox-${id}`, State: { Running: true }, AppArmorProfile: "docker-default",
+    HostConfig: { Privileged: false, CapDrop: ["ALL"], CapAdd: null, SecurityOpt: ["no-new-privileges"] },
+  };
+}
+
+export function kubernetesSecurity(id: string, overrides: object = {}) {
+  return { items: [{
+    metadata: { labels: { "opensandbox.io/id": id } },
+    spec: { containers: [
+      { name: "egress" },
+      { name: "sandbox", securityContext: {
+        allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"], add: ["SYS_ADMIN"] },
+        seccompProfile: { type: "Unconfined" }, appArmorProfile: { type: "Unconfined" }, ...overrides,
+      } },
+    ] },
+    status: { containerStatuses: [{ name: "sandbox", state: { running: {} } }] },
+  }] };
+}
+
 export function fakeSession(id = "sbx-1"): OpenSandboxSession & {
   commands: string[];
   runs: Array<{ command: string; options?: OpenSandboxRunOptions }>;
@@ -19,6 +40,9 @@ export function fakeSession(id = "sbx-1"): OpenSandboxSession & {
     commands,
     runs,
     files,
+    async inspectSecurity(backend) {
+      return backend === "kubernetes" ? kubernetesSecurity(id) : dockerSecurity(id);
+    },
     async run(command, options) {
       commands.push(command);
       runs.push({ command, options });
