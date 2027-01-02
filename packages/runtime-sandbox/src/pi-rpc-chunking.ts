@@ -34,19 +34,28 @@ export function piRpcSenderSource(limits: PiRpcLimits): string {
   return String.raw`
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
 import { constants } from 'node:os';
 const limit = ${limits.rpc_max_event_bytes};
 const size = ${piRpcSliceBytes(limits)};
 const hard = ${PI_RPC_CHUNK_HARD_MAX_BYTES};
 const [cli, ...args] = process.argv.slice(2);
-const child = spawn(cli, args, { stdio: ['inherit', 'pipe', 'inherit'] });
-const exit = once(child, 'close');
-for (const signal of ['SIGHUP', 'SIGTERM', 'SIGINT']) process.on(signal, () => child.kill(signal));
+let child, closed, failure;
+function fail(error) {
+  if (failure) return;
+  const allowed = ['PI_RPC_MESSAGE_TOO_LARGE', 'PI_RPC_CHUNK_TOO_MANY_PARTS', 'PI_RPC_TRUNCATED_FRAME'];
+  failure = error instanceof Error && allowed.includes(error.message) ? error.message : 'PI_RPC_SENDER_FAILED';
+  if (child?.pid && child.exitCode === null && child.signalCode === null) {
+    try { child.kill('SIGKILL'); } catch { /* 清理失败不能覆盖原错误。 */ }
+  }
+}
 const blocks = [Buffer.alloc(size)];
 let bytes = 0;
 async function send(frame) {
-  if (!process.stdout.write(frame)) await once(process.stdout, 'drain');
+  if (failure) throw new Error(failure);
+  // write 返回 true 只说明缓冲区未满，最后一帧也要等写入回调。
+  await new Promise((resolve, reject) => {
+    process.stdout.write(frame, error => error ? reject(error) : resolve());
+  });
 }
 async function flush() {
   if (bytes && blocks[Math.floor((bytes - 1) / size)][(bytes - 1) % size] === 13) bytes--;
@@ -70,6 +79,14 @@ async function flush() {
   bytes = 0;
 }
 try {
+  child = spawn(cli, args, { stdio: ['inherit', 'pipe', 'inherit'] });
+  // error 可能早于读取结束。始终等到 close 回收子进程，不让退出等待提前拒绝。
+  child.on('error', fail);
+  closed = new Promise(resolve => child.once('close', (code, signal) => resolve([code, signal])));
+  process.stdout.on('error', fail);
+  for (const signal of ['SIGHUP', 'SIGTERM', 'SIGINT']) process.on(signal, () => {
+    try { child.kill(signal); } catch (error) { fail(error); }
+  });
   for await (const input of child.stdout) {
     for (let start = 0; start < input.length;) {
       const lf = input.indexOf(10, start);
@@ -88,13 +105,17 @@ try {
     }
   }
   if (bytes) throw new Error('PI_RPC_TRUNCATED_FRAME');
-  const [code, signal] = await exit;
-  process.exitCode = code ?? (128 + constants.signals[signal]);
 } catch (error) {
-  child.kill('SIGKILL');
-  const code = /^PI_RPC_[A-Z_]+$/.test(error.message) ? error.message : 'PI_RPC_SENDER_FAILED';
-  process.stderr.write('PI_RPC_SENDER_ERROR:' + code + '\n');
-  process.exitCode = 1;
+  fail(error);
+}
+const [code, signal] = closed ? await closed : [];
+const signum = constants.signals[signal];
+if (Number.isInteger(code) && code >= 0 && code <= 255) process.exitCode = code;
+else if (Number.isInteger(signum) && !failure) process.exitCode = 128 + signum;
+else fail();
+if (failure) {
+  process.exitCode ||= 1;
+  process.stderr.write('PI_RPC_SENDER_ERROR:' + failure + '\n');
 }
 `;
 }

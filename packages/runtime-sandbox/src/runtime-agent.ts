@@ -1800,7 +1800,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
           : attemptOutcome.runnerErrorSource;
         runnerErrorCode = adapter.outputMode === "plain-final" ? undefined : attemptOutcome.runnerErrorCode;
       }
-      if (!spec.readOnlyConversation && !resumedExec && !semanticError && !piRecoveryStopped && attemptOutcome.error) {
+      if (!spec.readOnlyConversation && !resumedExec && !semanticError && !fatalOutputError && !piRecoveryStopped && attemptOutcome.error) {
         const reason = classifyCliSessionResumeError(attemptOutcome.error);
         if (reason === "context_window_exceeded") {
           const notice = "context_window_exceeded:compaction_required";

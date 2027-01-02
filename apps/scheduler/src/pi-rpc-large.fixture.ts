@@ -42,6 +42,7 @@ export async function captureLargePiEvent(writer: JobEvidenceWriter, piRpc: PiRp
     models: [{ id: "fixture", name: "fixture", input: ["text"], contextWindow: 65536, maxTokens: 256 }] };
   let frames = 0, maxBytes = 0;
   let evidencePath = "", sha256 = "";
+  let stopChild: (() => Promise<void>) | undefined;
   const host: RuntimeHost = {
     async run(command) {
       const output = await promisify(execFile)("/bin/sh", ["-c", local(command)], { cwd: root, env });
@@ -54,8 +55,17 @@ export async function captureLargePiEvent(writer: JobEvidenceWriter, piRpc: PiRp
     async readWorkspaceFile(file) { return readFile(local(file)); },
     async writeHumanInboxFile() { assert.fail(); },
     async runAsync(command) {
+      assert.equal(stopChild, undefined, "真实回读不得重启 Pi");
       const child = spawn("/bin/sh", ["-c", local(command)], { cwd: root, detached: true, env });
-      const exit = once(child, "close");
+      const exit = once(child, "close").then(([code]) => code ?? 1, () => 1);
+      stopChild = async () => {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          try { process.kill(-child.pid, "SIGKILL"); } catch (error) {
+            if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+          }
+        }
+        await exit;
+      };
       child.stdout.setEncoding("utf8");
       let stderr = "";
       child.stderr.on("data", data => { stderr = (stderr + data).slice(-2048); });
@@ -63,7 +73,7 @@ export async function captureLargePiEvent(writer: JobEvidenceWriter, piRpc: PiRp
         get stdinClosed() { return child.stdin.writableEnded; },
         async write(data) { if (!child.stdin.write(data)) await once(child.stdin, "drain"); },
         async closeStdin() { child.stdin.end(); },
-        async kill() { if (child.pid && child.exitCode === null) process.kill(-child.pid, "SIGKILL"); },
+        kill: stopChild,
         async *[Symbol.asyncIterator]() {
           let bytes = 0, prefix = "";
           for await (const chunk of child.stdout) {
@@ -80,9 +90,9 @@ export async function captureLargePiEvent(writer: JobEvidenceWriter, piRpc: PiRp
             // 还原 get_state 中的沙箱会话路径。分片为 base64，原字节不变。
             yield { type: "stdout", chunk: String(chunk).replaceAll(root, "/workspace") } as const;
           }
-          const [code] = await exit;
+          const exitCode = await exit;
           if (stderr) yield { type: "stderr", chunk: stderr } as const;
-          yield { type: "exit", exitCode: code ?? 1 } as const;
+          yield { type: "exit", exitCode } as const;
         },
       };
     },
@@ -120,8 +130,10 @@ export async function captureLargePiEvent(writer: JobEvidenceWriter, piRpc: PiRp
     assert.ok(evidencePath);
     return { path: evidencePath, sha256, bytes: String(size), pointer: "/partialResult/details/text" };
   } finally {
-    server.close();
-    await rm(root, { recursive: true, force: true });
+    try { await stopChild?.(); } finally {
+      server.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 }
 

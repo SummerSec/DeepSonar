@@ -120,6 +120,28 @@ function host(factory: (index: number) => PiProcess, nonempty = true) {
   return { runtime, processes };
 }
 
+test("#2107 发送端致命截断优先于可恢复网络错误，不重开会话或重发输入", async () => {
+  const { runtime, processes } = host(index => new PiProcess((command, proc) => {
+    if (command.type === "get_state") return state(proc, command);
+    if (index) return turn(proc, command);
+    proc.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+    proc.emit({ type: "agent_start" });
+    proc.queue.push({ type: "stderr", chunk: "network error: ECONNRESET\nPI_RPC_SENDER_ERROR:PI_RPC_TRUNCATED_FRAME\n" });
+    proc.exitCode = 1;
+    proc.ended = true;
+  }));
+  const events: unknown[] = [];
+  const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "合成输入",
+    piRpc: { rpc_chunking: true, rpc_chunk_bytes: 65536, rpc_max_event_bytes: 8 * 1024 * 1024 },
+    onEvent(event) { events.push(event.type); },
+  });
+  assert.equal(result.error, "PI_RPC_TRUNCATED_FRAME");
+  assert.equal(result.runnerErrorSource, "process");
+  assert.equal(events.includes("run.retrying"), false);
+  assert.equal(processes.length, 1);
+  assert.equal(processes[0]!.commands.filter(command => command.type === "prompt").length, 1);
+});
+
 test("#2107 分片尾帧复用 #2198 的原消息核验，已受理完成也不能吞掉失败", async () => {
   const limit = 1024 * 1024;
   const chunkBytes = limit / 2;

@@ -23,13 +23,21 @@ const frame = (overrides: Partial<PiRpcChunkFrame> = {}): PiRpcChunkFrame => ({
   type: "chunk", id: "a", seq: 1, total: 1, data: Buffer.from("{}").toString("base64"), ...overrides,
 });
 
-function send(input: Buffer, chunkBytes = 65536, code: number | "SIGKILL" = 0) {
+function send(input: Buffer, chunkBytes = 65536, code: number | "SIGKILL" = 0,
+  fixture: { missing?: boolean; preload?: string } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "pi-sender-"));
   try {
     const file = path.join(dir, "sender.mjs");
     writeFileSync(file, piRpcSenderSource({ rpc_chunking: true, rpc_chunk_bytes: chunkBytes, rpc_max_event_bytes: 1024 * 1024 }));
     const source = code === "SIGKILL" ? 'process.kill(process.pid, "SIGKILL")' : `process.exitCode=${code}; process.stdin.pipe(process.stdout)`;
-    return spawnSync(process.execPath, [file, process.execPath, "-e", source],
+    const args = ["--unhandled-rejections=strict"];
+    if (fixture.preload) {
+      const preload = path.join(dir, "fault.mjs");
+      writeFileSync(preload, fixture.preload);
+      args.push("--import", preload);
+    }
+    const cli = fixture.missing ? path.join(dir, "missing-private-fixture") : process.execPath;
+    return spawnSync(process.execPath, [...args, file, cli, "-e", source],
       { input, maxBuffer: 8 * 1024 * 1024, timeout: 10000 });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
@@ -60,6 +68,72 @@ test("发送端按 UTF-8 字节切片，等于上限直通，多一字节分片�
 
 test("发送端保留 Pi 收到的终止信号，不把信号退出误报成普通拒绝", { skip: process.platform === "win32" }, () => {
   assert.equal(send(Buffer.alloc(0), 65536, "SIGKILL").status, 137);
+});
+
+const senderFailure = "PI_RPC_SENDER_ERROR:PI_RPC_SENDER_FAILED\n";
+
+test("发送端启动失败只报固定错误，不泄露命令路径或未处理拒绝", () => {
+  const result = send(Buffer.alloc(0), 65536, 0, { missing: true });
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr.toString(), senderFailure);
+  assert.equal(result.stdout.length, 0);
+});
+
+// 只给本次启动的包装进程注入操作系统难以稳定复现的事件，子进程仍是真实的 Node。
+for (const signal of [null, "SIG_UNKNOWN"]) {
+  test(`发送端拒绝没有退出码且信号为 ${signal} 的关闭事件`, () => {
+    const result = send(Buffer.alloc(0), 65536, 0, { preload: `
+      import { ChildProcess } from 'node:child_process';
+      const emit = ChildProcess.prototype.emit;
+      ChildProcess.prototype.emit = function(event, ...args) {
+        return event === 'close' ? emit.call(this, event, null, ${JSON.stringify(signal)}) : emit.call(this, event, ...args);
+      };
+    ` });
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr.toString(), senderFailure);
+  });
+}
+
+test("发送失败与子进程异常并发时只报一次安全错误，非 Error 异常不引发二次异常", () => {
+  const result = send(Buffer.from("{}\n"), 65536, 0, { preload: `
+    import { ChildProcess } from 'node:child_process';
+    const spawn = ChildProcess.prototype.spawn;
+    ChildProcess.prototype.spawn = function(options) {
+      process.stdout.write = () => {
+        this.emit('error', new Error('private-child-failure'));
+        throw null;
+      };
+      return spawn.call(this, options);
+    };
+  ` });
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr.toString(), senderFailure);
+  assert.equal(result.stdout.length, 0);
+});
+
+test("发送端等待最后一次写入，异步失败不得被子进程的正常退出覆盖", () => {
+  const result = send(Buffer.from("{}\n"), 65536, 0, { preload: `
+    process.stdout.write = (frame, callback) => {
+      setTimeout(() => {
+        const error = new Error('PI_RPC_PRIVATE_FIXTURE');
+        callback?.(error);
+        process.stdout.emit('error', error);
+      }, 100);
+      return true;
+    };
+  ` });
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr.toString(), senderFailure);
+});
+
+test("发送端完整帧正常退出，截断时仍保留子进程非零退出码", () => {
+  const ok = send(Buffer.from("{}\n"));
+  assert.equal(ok.status, 0);
+  assert.equal(ok.stderr.length, 0);
+  assert.equal(ok.stdout.toString(), "{}\n");
+  const truncated = send(Buffer.from("{"), 65536, 23);
+  assert.equal(truncated.status, 23);
+  assert.equal(truncated.stderr.toString(), "PI_RPC_SENDER_ERROR:PI_RPC_TRUNCATED_FRAME\n");
 });
 
 test("发送端拒绝缺少 LF 的尾帧", () => {

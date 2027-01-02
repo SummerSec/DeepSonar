@@ -31,7 +31,9 @@
 
 启动和普通恢复（`resume-frozen`）沿用原快照。修改设置不会重写已有 Job；显式 `rerun-current` 通过准入后才用新快照替换当前快照。当前配置无法解析时返回 `409 SNAPSHOT_STALE`，保留原快照。历史快照没有整组字段时不开启分片，按原默认单帧限制读取；只有部分字段或字段非法时拒绝运行。关闭时同时停用发送和重组，收到 `chunk` 直接拒绝。
 
-[Pi 适配器](../packages/runtime-sandbox/src/runtime-adapters.ts)在沙箱中用 Node 启动原命令，stdin 和 stderr 直通。发送进程按 LF 收集当前事件，剥离可选 CR，按字节计数。未超过单帧上限的事件原样发送；超出时按原始字节切片，逐片编码为 `{type:"chunk", id, seq, total, data}`，`data` 为标准 base64。按单帧上限为 JSON 包装和换行预留空间，再计算实际片长，并在写出前复核长度。写端遇到背压会等待读端，不缓存下一组事件。保留子进程退出码与信号，截断或超限不会因正常关闭 stdin 被当作成功。
+[Pi 适配器](../packages/runtime-sandbox/src/runtime-adapters.ts)在沙箱中用 Node 启动原命令，stdin 和 stderr 直通。发送进程按 LF 收集当前事件，剥离可选 CR，按字节计数。未超过单帧上限的事件原样发送；超出时按原始字节切片，逐片编码为 `{type:"chunk", id, seq, total, data}`，`data` 为标准 base64。按单帧上限为 JSON 包装和换行预留空间，再计算实际片长，并在写出前复核长度。
+
+发送端等待每帧的写入回调，包括最后一帧。子进程报错与关闭分开处理，清理后只报告一次错误。保留真实非零退出码；已知终止信号按 `128 + 信号编号` 报告。启动失败、写入失败或缺少可识别的退出结果时，以非零码退出并向 stderr 写入 `PI_RPC_SENDER_ERROR:PI_RPC_SENDER_FAILED`，不附加命令、路径或异常原文。截断、超限和片数超限保留各自的固定错误码。宿主收到致命输出错误后不再自动恢复会话，即使同时出现网络错误也不重发输入。
 
 ### 接收侧边界
 - 接收侧 `PiRpcChunkAssembler` 按 `id` 聚合，收齐 `total` 后按 `seq` 顺序拼接并交给原有派发路径；不完整分组超过 30s 即丢弃并报 `PI_RPC_CHUNK_INCOMPLETE`。
