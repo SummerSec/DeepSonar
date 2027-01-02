@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -193,6 +193,8 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 ## 凭据、Skill 与 Model Gateway
 
 ### 凭据与 CLI 解析（#757）
+
+**目录与推理反馈（#2199）**：Hub 查询和提案共享[授权目录](../../apps/scheduler/src/domains/project-agent-allowlist/catalog.ts)，不等待上游探测。过期目录由 Scheduler 独立刷新，失败保留上次成功的快照。Gateway 确认模型不存在后，后续 Job 只能在原授权范围、同一模型和已有身份约束内选可用账号。冷却和刷新去重只在当前 Scheduler 进程生效，细则见[模型目录健康态](../PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md#健康态)。
 
 `resolveProviderCredentialForJob` 是 readiness 与 Job 创建共用的解析入口，对应需求 [FR-CRED-002](01-system-specification.md#fr-cred-002-providermodel-catalog-与兼容性)。解析先限定在本项目或全局的 active Provider 账号及独立的项目 CLI/凭据白名单内，再校验 Provider 协议与模型要求，不能先用系统 CLI 种子筛掉唯一有效账号。实现入口见[凭据解析](../../apps/scheduler/src/domains/provider-adapter/resolve-credential.ts)、[快照组装](../../apps/scheduler/src/domains/role-runtime-snapshot/application.ts)与 [readiness](../../apps/scheduler/src/readiness.ts)。
 

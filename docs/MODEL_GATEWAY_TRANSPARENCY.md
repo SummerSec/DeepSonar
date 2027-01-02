@@ -1,7 +1,7 @@
 # Model Gateway 透明传输（#923）
 
 > 状态：as-built；#928 已合入 main 616d7a36，工程证据见下文；后续 SHA 另验，不代表真实模型、生产或性能验收。
-> 同步日期：2026-12-26
+> 同步日期：2027-01-02
 
 **请求：Gateway 如何转发请求？**
 
@@ -280,6 +280,8 @@ P1-3 的 [分类器](../apps/scheduler/src/credential-refusal.ts)同时处理 Pi
 ### 上游 4xx/5xx 的平台稳定码审计
 
 上游 4xx/5xx 另记系统审计 action=`gateway.upstream_error`：只落**平台稳定码**（普通 4xx→`gateway_upstream_rejected`，结构化排队提示→`gateway_upstream_queue_reported`，5xx→`gateway_upstream_unavailable`）、HTTP 状态、`body_bytes` 与 `body_state`（`observed`/`not_counted`/`incomplete`），归属沿用审计行的 project/Job 与 `after.attempt_id`。`caller_request_id` 取自调用方 `x-deepsonar-request-id`，只保留合法 UUID 形状、其余为 `null`，且**不是可信归因**。上游错误正文、`type`/`code`/`param`、`message`、请求头原文一律不落日志、不落审计——即使字段长得像标识符也可能含敏感值。写入走既有尽力而为路径，审计失败不改变上游响应。
+
+**模型不存在（#2199）**。网关复用[有界扫描器](../apps/scheduler/src/gateway-repair-usage.ts)，只在推理 POST 完整返回 404 且有明确的模型错误码或与请求模型精确匹配的已知错误格式时，通知[模型目录](PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md#健康态)暂停该账号的对应模型。普通路径 404、模型不存在或无权限的歧义提示、限流和断流不触发。原响应、用量结算和禁止重放规则不变；目录发现是独立的只读请求，不重发推理。
 
 **排队与流异常（#1665、#1677）**。网关复用已有用量扫描器解析的首个 JSON 错误对象或首个 SSE 数据帧。只有未中断、扫描结果为上游报错、顶层 `error.type` 精确匹配 [DevEco 适配器测试](https://github.com/magpie-community/plugins/blob/main/packages/deveco/index.test.mjs)中的 `WaitingInLine` 且 `error.code` 与网关收到的 406 或 429 一致，才记录排队提示。仅在 `gateway.usage_unconfirmed` 增加固定布尔标记，保留扫描原因。网关所见状态可能经过适配器转换，无法据此还原提供方原始状态。提示不证明受理、执行或计费。当前没有可信的队列查询或撤销协议，不跟踪上游提供的链接，不因上游自述未开始而重发。沿用原效果账本、未知用量和禁止重放规则。
 

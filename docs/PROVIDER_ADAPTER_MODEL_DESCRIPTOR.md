@@ -20,9 +20,15 @@
 
 默认 **不是** `passthrough_allowed`。透传须项目级 / 平台开关显式打开，并写入 Job 快照。
 
+### 目录有效期与模型冷却（#2199）
+
+- 只有连接正常且最近一次成功发现仍在有效期内，目录才标为 `verified`。到期即标为 `stale`，Hub 默认不能据此指定模型。项目授权、账号启用子集和原生配置仍独立校验。有效期由 [Scheduler 配置](../apps/scheduler/src/config.ts) 的 `DEEPSONAR_MODEL_CATALOG_TTL_SEC` 控制。
+- Hub 列举或校验可用来源时，平台对已授权、连接正常且有发现时间的过期目录发起[后台发现](../apps/scheduler/src/domains/credential/catalog-refresh.ts)。同账号只保留一次在途请求，完成后短时去重。只读管理接口不触发探测。失败、空响应或凭据在探测期间变化时保留原数据，不延长有效期，也不修改连接健康。
+- Gateway 只对完整推理响应中明确指向当前模型的 `404` 启动[冷却](../apps/scheduler/src/domains/provider-adapter/model-catalog-health.ts)，并触发同一刷新流程。冷却期间从 Hub 候选中移除该账号的对应模型；目录仍列出它、允许未验证模型或开启透传都不能解除冷却。到期后重新按当前目录和授权选择。去重与冷却保存在 Scheduler 进程内，重启后只保留数据库中的目录。
+
 ## 账号与角色的关系
 
-`Credential.agent_cli` 指定账号唯一可用的 CLI（#658）。Scheduler 在筛选候选、校验白名单和创建 Job 快照时都检查该字段。字段缺失或非法时拒绝使用账号。
+`Credential.agent_cli` 非空时只允许指定的 CLI；为空时按 Provider 协议判断兼容性（#1554）。Scheduler 在筛选候选、校验白名单和创建 Job 快照时都检查该约束。
 
 创建账号时可以按 Provider 协议筛选 CLI。协议支持某个 CLI，不代表已有账号可以使用它。保存 RoleConfig 不得改写账号绑定。
 
