@@ -352,7 +352,11 @@ function dispositionDetail(id: string, saved: boolean): FindingDetail {
       evidence: { review: [], test: [] }, rounds: [], intents: [], hubs: [],
       flow: { nodes: [], edges: [] }, gaps: [], node_ids: [], edge_ids: [],
     },
-    disposition_history: saved ? [{ disposition: "duplicate", duplicate_of: "original-b", by: "经办人", at: null, note: null, evidence: [] }] : [],
+    disposition_history: saved ? [
+      { disposition: "duplicate", duplicate_of: "original-b", by: "经办人", at: null, note: null, evidence: [] },
+      { disposition: "duplicate", duplicate_of: "previous-record", by: "经办人", at: null, note: "", evidence: [] },
+      { disposition: "duplicate", duplicate_of: null, by: "经办人", at: null, note: null, evidence: [] },
+    ] : [],
     derived_from_findings: [{ ...target, canvas_id: null, disposition: "duplicate" }],
   };
 }
@@ -572,6 +576,9 @@ test("人工标记重复只提交选中的同项目记录，失败保留选择�
       assert.match(document.querySelector(selector)?.textContent ?? "", /重复（已提交）/, selector);
     }
     assert.ok(document.querySelector('[aria-label="人工处置审计时间轴"] a[href$="finding=original-b"]'));
+    const timeline = document.querySelector('[aria-label="人工处置审计时间轴"]')!;
+    assert.match(timeline.textContent ?? "", /原记录 previous/);
+    assert.doesNotMatch(timeline.textContent ?? "", /原记录 target-a|原记录 null/);
     assert.doesNotMatch(document.body.textContent ?? "", /duplicate|原记录不可用/);
     await click(trigger);
     assert.match(document.querySelector('[aria-label="关联原记录"]')?.textContent ?? "", /原始记录/);

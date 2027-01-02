@@ -28,7 +28,8 @@ export function FindingDispositionHistory({ history, projectId }: {
             title: label,
             actor: entry.by ?? undefined,
             timestamp: entry.at ? formatTime(entry.at) : undefined,
-            summary: entry.note ?? (entry.evidence.length > 0 ? `附加 ${entry.evidence.length} 条证据` : undefined),
+            summary: entry.note?.trim() || (original ? `原记录 ${original.slice(0, 8)}`
+              : entry.evidence.length > 0 ? `附加 ${entry.evidence.length} 条证据` : undefined),
             dotColor: entry.disposition === "confirmed_vuln" ? "var(--badge-failed)" : entry.disposition === "rejected_fp" ? "var(--badge-pending)" : "var(--accent)",
             defaultOpen: index === 0 && hasDetails,
             details: hasDetails ? (
