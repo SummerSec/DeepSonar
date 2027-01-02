@@ -6,12 +6,12 @@ import { dashboardWindow, type DashboardWindow } from "./domains/dashboard/calen
 export const FAILURE_STATUSES = ["failed", "timeout", "orphan"] as const;
 
 /** 只匹配同项目、同作业、同一失败执行及其直接后继。旧的作业级审计不补猜。 */
-export function attemptFailureFacts(scope:
+export function attemptFailureFacts(db: typeof sql, scope:
   | { projectId: string; jobId: string }
   | { projectId: string | null; window: DashboardWindow },
 ) {
   const { projectId } = scope;
-  return sql`
+  return db`
     SELECT a.id,
       CASE WHEN a.outcome_json->>'reason' = ANY(${AttemptFailureCode.options}::text[]) THEN a.outcome_json->>'reason'
            WHEN a.status IN ('timeout', 'orphan') THEN a.status ELSE 'other' END AS failure_code,
@@ -29,13 +29,13 @@ export function attemptFailureFacts(scope:
         AND actor_type IN ('user','api_token','bootstrap_admin','internal') AND after_json->>'status'='pending'
         AND after_json ? 'source_attempt_id'
         AND (${projectId}::uuid IS NULL OR project_id=${projectId}::uuid)
-        ${"jobId" in scope ? sql`AND resource_id=${scope.jobId}` : sql``}
+        ${"jobId" in scope ? db`AND resource_id=${scope.jobId}` : db``}
     ) m ON m.project_id=j.project_id AND m.resource_id=j.id::text
        AND m.source_id=a.id::text AND m.target_no=to_jsonb(n.attempt_no)
     WHERE a.status=ANY(${FAILURE_STATUSES}::text[])
       AND (${projectId}::uuid IS NULL OR j.project_id=${projectId}::uuid)
-      ${"jobId" in scope ? sql`AND a.job_id=${scope.jobId}`
-        : sql`AND a.finished_at BETWEEN ${scope.window.last7Start} AND ${scope.window.now}`}`;
+      ${"jobId" in scope ? db`AND a.job_id=${scope.jobId}`
+        : db`AND a.finished_at BETWEEN ${scope.window.last7Start} AND ${scope.window.now}`}`;
 }
 
 export interface AttemptFailureBucket {
@@ -53,7 +53,7 @@ export async function loadAttemptFailures(projectId: string | null, window = das
         CASE WHEN automatic THEN 'auto_provision_retry'
              WHEN manual_rerun_after THEN 'manual_rerun'
              WHEN has_later THEN 'unknown' ELSE 'none' END AS recovery
-      FROM (${attemptFailureFacts({ projectId, window })}) facts
+      FROM (${attemptFailureFacts(sql, { projectId, window })}) facts
     )
     SELECT failure_code, recovery,
       recovery IN ('manual_rerun','auto_provision_retry') AND next_status IS NOT DISTINCT FROM 'succeeded' AS recovered,

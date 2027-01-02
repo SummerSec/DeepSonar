@@ -186,6 +186,21 @@ if (testDatabaseUrl) {
         assert.match(metrics, /failure_code="egress_port_conflict",recovered="false",recovery="manual_rerun"/);
         assert.doesNotMatch(metrics + JSON.stringify(summary), new RegExp(`PRIVATE_|${jobId}|${a4}|${projectId}`));
       });
+      await t.test("人工重跑的直接后继结果未确认，更晚成功也不能补算为恢复", async () => {
+        const before = (await ops()).manual_recovery;
+        const id = randomUUID(), source = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${id}, ${projectId}, ${canvasId}, 'test', 'succeeded', ${sql.json({})})`;
+        await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, finished_at) VALUES
+          (${source}, ${id}, 1, 'failed', now()), (${randomUUID()}, ${id}, 2, 'unknown', now()),
+          (${randomUUID()}, ${id}, 3, 'succeeded', now())`;
+        await sql`INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, project_id, after_json)
+          VALUES ('user', 'tester', ${action}, 'job', ${id}, ${projectId},
+            ${sql.json({ status: "pending", source_attempt_id: source, target_attempt_no: 2 })})`;
+        const { attempts } = detailSchema.parse(await get(`/jobs/${id}`));
+        assert.deepEqual(attempts.map(row => row.recovery), [null, null, "manual_rerun"]);
+        assert.deepEqual((await ops()).manual_recovery, before);
+      });
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (endSql) await endSql().catch(() => undefined);

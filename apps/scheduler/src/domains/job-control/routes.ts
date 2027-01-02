@@ -608,7 +608,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
                  snapshot_identity_json, state_json, sandbox_id, session_id, outcome_json, error,
                  started_at, finished_at, created_at, updated_at, f.failure_code AS failure_reason, f.manual_rerun_after
             FROM job_attempts a
-            LEFT JOIN (${attemptFailureFacts({ jobId: String(job.id), projectId: String(job.project_id) })}) f ON f.id=a.id
+            LEFT JOIN (${attemptFailureFacts(sql, { jobId: String(job.id), projectId: String(job.project_id) })}) f ON f.id=a.id
             WHERE a.job_id = ${id} ORDER BY attempt_no DESC`,
       sql`SELECT e.id, e.attempt_id, e.effect_id, e.effect_kind, e.step, e.replay_policy, e.status,
                  e.resource_identity_json, e.intent_json, e.settlement_json, e.evidence_ref, e.error,
