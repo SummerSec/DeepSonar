@@ -16,6 +16,7 @@ if (!testDatabaseUrl) {
     // local .env can never redirect the integration run to a default DB.
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
+    delete process.env.DEEPSONAR_DISPATCH_POLL_SEC; // 使用默认事件驱动配置，不启用兜底轮询。
 
     const { migrate, sql } = await import("./db.js");
     const { claimPendingJobs, dispatchOnce, drainInFlight } = await import("./dispatcher.js");
@@ -579,13 +580,14 @@ if (!testDatabaseUrl) {
       await runDispatchFairnessFixture(sql, claimPendingJobs, credentialId);
 
       await setRules({ maxGlobalJobs: null, maxJobsPerProject: null, maxConcurrentProvisioning: null });
-      await t.test("#2236 管理面持续不可用时暂停领取，探针、部署检查与恢复认领一致", async (context) => {
+      await t.test("#2236 关闭轮询后管理面恢复自动领取，探针和部署检查一致", async (context) => {
         const { checkManagementClaimGate } = await import("./dispatch-opensandbox-health.fixture.js");
+        const { deleteDispatchFixtureRows } = await import("./dispatch-create-circuit.fixture.js");
         const id = await insertJob(projectIds[0]);
         try {
           await checkManagementClaimGate(context, id);
         } finally {
-          await sql`DELETE FROM jobs WHERE id=${id}`;
+          await deleteDispatchFixtureRows(sql, [id], []);
         }
       });
       await t.test("#2032 上传熔断冷却后单次探测，失败重新冷却，成功恢复真实认领", async () => {

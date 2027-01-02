@@ -10,10 +10,11 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { config } from "./config.js";
 import { sql } from "./db.js";
-import { claimPendingJobs } from "./dispatcher.js";
+import { drainInFlight, startDispatcher } from "./dispatcher.js";
 import { registerSystemRoutes } from "./domains/system/routes.js";
 import { getProcessGauge, renderMetrics } from "./metrics.js";
-import { resetOpenSandboxServerStatusForTests } from "./opensandbox-health.js";
+import { openSandboxServerStatus, resetOpenSandboxServerStatusForTests } from "./opensandbox-health.js";
+import { runner } from "./runtime.js";
 import { createPlatformMaintenanceGate, registerPlatformMaintenanceGuard } from "./platform-maintenance.js";
 
 export async function checkManagementClaimGate(t: TestContext, jobId: string): Promise<void> {
@@ -58,7 +59,7 @@ export async function checkManagementClaimGate(t: TestContext, jobId: string): P
     assert.ok(!body.includes(apiKey) && !body.includes(domain));
     return z.object({
       ok: z.literal(true), ready: z.boolean(),
-      opensandbox: z.object({ ready: z.boolean(), error: z.string().nullable(), checkedAt: z.iso.datetime() }),
+      opensandbox: z.object({ ready: z.boolean(), error: z.string().nullable(), checkedAt: z.iso.datetime(), domain: z.never().optional() }),
     }).parse(JSON.parse(body));
   };
   // 只执行两份 Compose 中的 Node 探针，不启动容器。
@@ -86,29 +87,39 @@ export async function checkManagementClaimGate(t: TestContext, jobId: string): P
   for (const method of ["error", "info"] as const) t.mock.method(console, method, (line: string) => {
     if (line.includes("opensandbox.management.claims_")) events.push(line);
   });
-  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-  for (const [failure, reason] of [["hang", "TIMEOUT"], ["http", "HTTP_502"], ["invalid", "INVALID_RESPONSE"]] as const) {
-    mode = failure;
-    const [body, first, second] = await Promise.all([health(), claimPendingJobs(), claimPendingJobs(), checkCompose(false)]);
-    if (mode === "hang") assert.equal(requests, 1, "并发健康检查与领取共用同一次超时探测");
-    assert.equal(body.ready, false);
-    assert.equal(body.opensandbox.ready, false);
-    assert.equal(body.opensandbox.error, `OPENSANDBOX_MANAGEMENT_${reason}`);
-    assert.equal(body.opensandbox.checkedAt, new Date().toISOString());
-    assert.deepEqual([first, second], [[], []]);
-    assert.equal(getProcessGauge("deepsonar_opensandbox_management_claims_paused"), 1);
-    assert.equal(events.length, 1);
-    t.mock.timers.tick(10_000);
+  assert.equal(config.timeouts.dispatchPollSec, 0, "本用例必须关闭兜底轮询");
+  t.mock.method(runner, "provision", async () => { throw new Error("隔离回归止于领取"); });
+  const stop = startDispatcher();
+  try {
+    for (const [failure, reason] of [["hang", "TIMEOUT"], ["http", "HTTP_502"], ["invalid", "INVALID_RESPONSE"]] as const) {
+      mode = failure;
+      const expected = `OPENSANDBOX_MANAGEMENT_${reason}`;
+      // 只读上次探测结果，不能由测试调用健康路由或领取接口来推动恢复。
+      await t.waitFor(() => assert.equal(openSandboxServerStatus().error, expected), { timeout: 9_000 });
+      const [body] = await Promise.all([health(), checkCompose(false)]);
+      assert.equal(requests, { hang: 1, http: 4, invalid: 5 }[mode], "缓存期内健康检查不能重复请求 List");
+      assert.equal(body.ready, false);
+      assert.equal(body.opensandbox.ready, false);
+      assert.equal(body.opensandbox.error, expected);
+      assert.equal(getProcessGauge("deepsonar_opensandbox_management_claims_paused"), 1);
+      assert.equal(events.length, 1);
+    }
+    assert.equal((await sql`SELECT status FROM jobs WHERE id=${jobId}`)[0]?.status, "pending");
+    assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${jobId}`).length, 0);
+    mode = "ready";
+    await t.waitFor(async () => {
+      assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${jobId}`).length, 1);
+    }, { timeout: 9_000, interval: 50 });
+    assert.equal(getProcessGauge("deepsonar_opensandbox_management_claims_paused"), 0);
+    const [body] = await Promise.all([health(), checkCompose(true)]);
+    assert.equal(body.ready, true);
+    assert.equal(body.opensandbox.ready, true);
+    assert.equal(body.opensandbox.error, null);
+    assert.equal(requests, 6);
+  } finally {
+    stop();
+    await drainInFlight();
   }
-  assert.equal((await sql`SELECT status FROM jobs WHERE id=${jobId}`)[0]?.status, "pending");
-  assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${jobId}`).length, 0);
-  mode = "ready";
-  const [body, claims] = await Promise.all([health(), claimPendingJobs(), checkCompose(true)]);
-  assert.equal(body.ready, true);
-  assert.equal(body.opensandbox.ready, true);
-  assert.equal(body.opensandbox.error, null);
-  assert.deepEqual(claims.map(row => row.id), [jobId]);
-  assert.deepEqual(await claimPendingJobs(), []);
 
   // List 恢复不能覆盖独立的上传熔断，也不能由健康检查触发自愈。
   const upload = await import("./opensandbox-upload-circuit.js");
@@ -128,4 +139,19 @@ export async function checkManagementClaimGate(t: TestContext, jobId: string): P
   assert.match(metrics, /deepsonar_opensandbox_management_claim_transitions_total\{state="paused"\} 1\n/);
   assert.match(metrics, /deepsonar_opensandbox_management_claim_transitions_total\{state="resumed"\} 1\n/);
   for (const text of [...events, metrics]) assert.ok(!text.includes(apiKey) && !text.includes(domain));
+
+  // 同进程维护启停：第二次启动即使复用失败缓存，也必须独立报告暂停，不得伪造恢复。
+  mode = "invalid";
+  resetOpenSandboxServerStatusForTests();
+  for (const count of [3, 4]) {
+    const stopPaused = startDispatcher();
+    try {
+      await t.waitFor(() => assert.equal(getProcessGauge("deepsonar_opensandbox_management_claims_paused"), 1));
+      assert.equal(events.length, count);
+      assert.match(events.at(-1)!, /claims_paused.*MANAGEMENT_INVALID_RESPONSE/);
+    } finally {
+      stopPaused();
+    }
+    assert.equal(getProcessGauge("deepsonar_opensandbox_management_claims_paused"), 0);
+  }
 }
