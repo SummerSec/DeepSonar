@@ -94,9 +94,13 @@ def validate_container_limits(inspect_payload, expected_limits=None):
     missing = []
     if not isinstance(memory, int) or isinstance(memory, bool) or memory <= 0:
         missing.append("memory")
-    if memory_swap is not None:
-        if not isinstance(memory_swap, int) or isinstance(memory_swap, bool) or memory_swap <= 0 or memory_swap > memory:
-            missing.append("memory_swap")
+    if (
+        not isinstance(memory_swap, int)
+        or isinstance(memory_swap, bool)
+        or memory_swap <= 0
+        or (isinstance(memory, int) and not isinstance(memory, bool) and memory > 0 and memory_swap > memory)
+    ):
+        missing.append("memory_swap")
     if not isinstance(pids_limit, int) or isinstance(pids_limit, bool) or pids_limit <= 0:
         missing.append("PIDs")
     has_nano_cpus = isinstance(nano_cpus, int) and not isinstance(nano_cpus, bool) and nano_cpus > 0

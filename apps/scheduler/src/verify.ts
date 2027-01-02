@@ -8,7 +8,7 @@ import { syncVerificationMetadata } from "./verify-metadata.js";
  */
 import { ensureHumanBlocker, insertEdgeIfAbsent } from "./verify-human-blocker.js";
 import { assessEscalation, escalationFields, observeEscalation, type EscalationDecision } from "./verify-escalation.js";
-import { insertAuditLog } from "./audit.js";
+import { insertTerminalAudit } from "./domains/job-lifecycle/transition-audit.js";
 import { sql } from "./db.js";
 import { withoutHumanEvidence } from "./finding-evidence.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
@@ -313,13 +313,14 @@ export async function collectEvidenceSnapshot(
 async function recordVerifyGateAudit(
   tx: Tx,
   opts: {
+    jobId: string;
     projectId: string;
     findingId: string;
     gate: FactFirstGateResult;
     subjectRevision: string | null;
   },
 ): Promise<void> {
-  await insertAuditLog(tx, {
+  await insertTerminalAudit(tx, {
     actorType: "system",
     actorId: "scheduler",
     action: "finding.verify_gate",
@@ -333,11 +334,7 @@ async function recordVerifyGateAudit(
     },
     result: opts.gate.ok ? "ok" : "denied",
     errorCode: opts.gate.ok ? null : opts.gate.result,
-    bestEffort: true,
-    onError: (error) => {
-      console.error("[audit] 系统写入失败 finding.verify_gate:", error instanceof Error ? error.message : error);
-    },
-  });
+  }, { jobId: opts.jobId, trigger: "verify_gate" });
 }
 
 export function evaluateFindingFactGate(
@@ -524,7 +521,7 @@ export async function createVerifyRound(
   if (active.length > 0) return null;
 
   const evidence = await collectEvidenceSnapshot(tx, findingId, (opts.finding.job_id as string) ?? null, opts.canvasId);
-  await syncVerificationMetadata(tx, opts.finding, opts.canvasId, evidence);
+  await syncVerificationMetadata(tx, opts.finding, opts.canvasId, evidence, opts.parentJobId);
   const signature = evidenceSignature(evidence);
   const existingRequirements = (openRound?.requirements_json ?? {}) as Record<string, unknown>;
   // Any open round without a runnable Job is scheduler-owned state that must
@@ -540,6 +537,7 @@ export async function createVerifyRound(
     });
   }
   await recordVerifyGateAudit(tx, {
+    jobId: opts.parentJobId,
     projectId: opts.projectId,
     findingId,
     gate,
@@ -1051,7 +1049,7 @@ export async function closeVerifyRound(
 
   const originJobId = (finding.job_id as string) ?? null;
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId, (job.canvas_id as string | null) ?? null);
-  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence);
+  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence, jobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (opts.jobStatus === "succeeded" && strategy.ok && String(opts.proposedVerdict ?? "").toLowerCase() === "confirmed") {
     await applyVulnologyInVerifyTx(tx, {
@@ -1060,6 +1058,7 @@ export async function closeVerifyRound(
     });
   }
   await recordVerifyGateAudit(tx, {
+    jobId,
     projectId: job.project_id as string,
     findingId,
     gate,
@@ -1310,7 +1309,7 @@ export async function maybeReverifyAfterFollowup(
 
   const originJobId = (finding.job_id as string) ?? null;
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId, (job.canvas_id as string | null) ?? null);
-  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence);
+  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence, selfJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (strategy.ok) {
     await applyVulnologyInVerifyTx(tx, {
@@ -1319,6 +1318,7 @@ export async function maybeReverifyAfterFollowup(
     });
   }
   await recordVerifyGateAudit(tx, {
+    jobId: selfJobId,
     projectId: job.project_id as string,
     findingId,
     gate,

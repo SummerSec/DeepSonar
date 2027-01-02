@@ -96,11 +96,12 @@ class ResourcePreflightTests(unittest.TestCase):
         self.assertIn("SANDBOX_RESOURCE_LIMITS_UNKNOWN", output.getvalue())
 
     def test_validate_container_limits_enforces_cpu_memory_pids_and_ceilings(self):
-        valid = {"HostConfig": {"Memory": 512 * 1024 * 1024, "PidsLimit": 256, "NanoCpus": 2_000_000_000, "CpuQuota": 0}}
+        mem = 512 * 1024 * 1024
+        valid = {"HostConfig": {"Memory": mem, "MemorySwap": mem, "PidsLimit": 256, "NanoCpus": 2_000_000_000, "CpuQuota": 0}}
         preflight.validate_container_limits(valid)
         preflight.validate_container_limits(
             valid,
-            expected_limits={"memory": 512 * 1024 * 1024, "pids_limit": 256, "nano_cpus": 2_000_000_000},
+            expected_limits={"memory": mem, "pids_limit": 256, "nano_cpus": 2_000_000_000},
         )
         # CpuQuota + CpuPeriod alone satisfies CPU enforcement and respects nano_cpus ceiling.
         quota_valid = {"HostConfig": {"Memory": 1024, "MemorySwap": 1024, "PidsLimit": 64, "NanoCpus": 0, "CpuQuota": 100_000, "CpuPeriod": 100_000}}
@@ -116,13 +117,15 @@ class ResourcePreflightTests(unittest.TestCase):
         for bad in (
             None,
             {},
-            {"HostConfig": {"Memory": 0, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
+            {"HostConfig": {"Memory": 0, "MemorySwap": 0, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
+            {"HostConfig": {"Memory": 1024, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
+            {"HostConfig": {"Memory": 1024, "MemorySwap": 0, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
             {"HostConfig": {"Memory": 1024, "MemorySwap": -1, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
             {"HostConfig": {"Memory": 1024, "MemorySwap": 2048, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
-            {"HostConfig": {"Memory": 1024, "PidsLimit": -1, "NanoCpus": 1_000_000_000}},
-            {"HostConfig": {"Memory": 1024, "PidsLimit": 64, "NanoCpus": 0, "CpuQuota": 100_000}},
-            {"HostConfig": {"Memory": 1024, "PidsLimit": 64, "NanoCpus": 0, "CpuQuota": 0}},
-            {"HostConfig": {"Memory": True, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
+            {"HostConfig": {"Memory": 1024, "MemorySwap": 1024, "PidsLimit": -1, "NanoCpus": 1_000_000_000}},
+            {"HostConfig": {"Memory": 1024, "MemorySwap": 1024, "PidsLimit": 64, "NanoCpus": 0, "CpuQuota": 100_000}},
+            {"HostConfig": {"Memory": 1024, "MemorySwap": 1024, "PidsLimit": 64, "NanoCpus": 0, "CpuQuota": 0}},
+            {"HostConfig": {"Memory": True, "MemorySwap": True, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
         ):
             with self.assertRaises(preflight.ResourcePreflightError) as err:
                 preflight.validate_container_limits(bad)

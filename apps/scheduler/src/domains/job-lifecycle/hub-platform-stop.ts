@@ -7,7 +7,6 @@ import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js
 import { createSqlJobLifecycleApplication } from "./application.js";
 import { recordPendingTerminalCloseout } from "./reaper-closeout.js";
 import { readPersistedPlanObjective } from "../plan-protocol/objective.js";
-import { readRecoveryDiagnostics } from "../job-control/recovery-diagnostics.js";
 
 type StopCode = "plan_objective_stopped" | "completion_repair_exhausted" | "repair_token_exhausted" | "repair_deadline_exhausted";
 
@@ -127,62 +126,4 @@ export async function stopPlatformBlockedHubs(input: {
     }
   }
   return { stoppedJobs, nextJobId: candidates.length ? String(candidates.at(-1)!.id) : null };
-}
-
-export type CloseDeadEndWaitingResult =
-  | { closed: true; job: Record<string, unknown> }
-  | {
-    closed: false;
-    reason:
-      | "job_not_found"
-      | "not_waiting_human"
-      | "accepted_completion_present"
-      | "unresolved_effects_present"
-      | "not_platform_dead_end"
-      | "cancel_rejected";
-    category?: string;
-  };
-
-/**
- * #2105 A2: Governed non-success closeout for historical `waiting_human` Jobs
- * classified by kernel facts as `confirmed_platform_dead_end`.
- * Preserves hard gates: never closes `unknown_effects`, non-platform waits,
- * or Jobs with an accepted `persisted_deferred` completion receipt.
- */
-export async function closeConfirmedPlatformDeadEndWaitingJob(input: {
-  db?: typeof sql;
-  jobId: string;
-  reason?: string;
-}): Promise<CloseDeadEndWaitingResult> {
-  const db = input.db ?? sql;
-  const closeReason = input.reason?.trim() || "confirmed_platform_dead_end_closed";
-  return await db.begin(async (raw) => {
-    const tx = asSqlExecutor(raw);
-    const [ref] = await tx`SELECT canvas_id FROM jobs WHERE id=${input.jobId}`;
-    if (!ref) return { closed: false, reason: "job_not_found" } as const;
-    if (ref.canvas_id) {
-      await tx`SELECT id FROM canvases WHERE id=${ref.canvas_id} FOR UPDATE`;
-    }
-    const [job] = await tx`SELECT id, canvas_id, project_id, status FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
-    if (!job) return { closed: false, reason: "job_not_found" } as const;
-    if (String(job.status) !== "waiting_human") return { closed: false, reason: "not_waiting_human" } as const;
-    const [latestReceipt] = await tx`SELECT payload_json->>'status' AS status FROM events
-      WHERE job_id=${input.jobId} AND type='control_receipt'
-        AND payload_json->>'operation'='mark_job_done'
-      ORDER BY job_seq DESC LIMIT 1`;
-    if (latestReceipt?.status === "persisted_deferred") {
-      return { closed: false, reason: "accepted_completion_present" } as const;
-    }
-    const diag = await readRecoveryDiagnostics(tx, input.jobId);
-    if (!diag) return { closed: false, reason: "job_not_found" } as const;
-    if (diag.unresolved_effects.length > 0) {
-      return { closed: false, reason: "unresolved_effects_present", category: diag.classification.category } as const;
-    }
-    if (diag.classification.category !== "confirmed_platform_dead_end") {
-      return { closed: false, reason: "not_platform_dead_end", category: diag.classification.category } as const;
-    }
-    const cancelled = await createSqlJobLifecycleApplication(tx).cancelJob(input.jobId, closeReason);
-    if (!cancelled) return { closed: false, reason: "cancel_rejected", category: diag.classification.category } as const;
-    return { closed: true, job: cancelled } as const;
-  });
 }

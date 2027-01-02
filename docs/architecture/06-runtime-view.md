@@ -109,7 +109,7 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 
 离线/隔离 PostgreSQL 夹具覆盖 CAS、依赖、留存字节、停止与历史拒绝；v2 replay 分项结果与 dirty provenance 限制见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)（不视作 `5619154f` 精确最终验收，也不是 17 个独立测试），不等同于真实模型、生产部署或独立人工质量集验收。
 
-2026-10-31 的 terminal/bootstrap 回归已验证 `finalizeJob` core 终态事务将 Job/model token、Control token、audit 与终态收口原子提交，终态后实际 HTTP 请求返回 401，`gateway-token-revocation.ts` 复用调用方 Job 锁且不吞失败（仅覆盖该路径，不推断所有 drain/Reaper 清理路径）。schema rebuild/restore 夹具证据同见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。
+2026-10-31 的 terminal/bootstrap 回归已验证 `finalizeJob` core 终态事务将 Job/model token、Control token、audit 与终态收口原子提交，终态后实际 HTTP 请求返回 401，`gateway-token-revocation.ts` 复用调用方 Job 锁且不吞撤销失败（仅覆盖该路径，不推断所有 drain/Reaper 清理路径）。schema rebuild/restore 夹具证据同见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。
 
 #### Plan v1 历史只读边界（#775 B / v1）
 
@@ -259,9 +259,19 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
   - **停派与自动复检恢复**：仅检查失败时写入 `worker_nodes.dispatch_paused_at` 暂停派新任务（领取 SQL 过滤，心跳不清除），在途 Job、会话与沙箱不受影响。空闲停派宿主由挂在 `startDispatcher()` / `stopDispatcher()` 的定时复检循环（`startWorkerHealthCheckLoop()`）按最小间隔（`WORKER_HEALTH_REPROBE_INTERVAL_MS`）驱动。恢复要求连续通过 `resumePasses` 次（`worker_nodes.dispatch_resume_passes`，一次失败清零），写入与解除以 `worker_nodes.dispatch_check_token`（数据库 `RETURNING`）做 CAS；落地 `verified` / `resumed` / `paused` 后清进程内待检标记，未停派宿主验证通过即释放租约。
 - **宿主主动终止（#1181）**：FR-JOB-005 独立核对旧执行清理和传输中断。只有匹配当前 Attempt、沙箱与效果的宿主审计可确认主动终止；主动终止阻止自动恢复，迟到传输观察不得改写该结论，且确认沙箱销毁、撤权、租约释放与精确结算后仍保留旧执行已退出事实。单独的 `HOST_KILL` 错误文字不能证明终止或清理。隔离 PostgreSQL 回归覆盖上述分支。
 
+### 终态提交与回收（#2200）
+
+- `failExecution`、`finalizeJob` 和 Reaper 同事务提交任务、执行记录、快照和实际撤权。模型主执行、观测记忆和控制授权的撤销时间、原因保存在各自授权表。撤权失败、强制审计拒绝、连接、权限或结构错误都向上传播。事务回滚时已追加的审计也回滚。
+- 对终态转换、终态批量撤销和验证门禁的审计副本（`job.status_transition`、`job_token.revoke`、`finding.verify_gate`）用保存点隔离 [INSERT 的特定存储及锁错误](../../apps/scheduler/src/domains/job-lifecycle/transition-audit.ts)。沿用追加权限，临时锁超时不延长更短的外层设置，退出保存点时恢复。失败按 Job、资源 ID、动作和 SQLSTATE 告警并累计 `deepsonar_job_transition_audit_failures_total`；可按告警中的 ID 核对授权表，不伪造审计成功或重放撤权。主动撤销、定向撤销和其他强制审计不适用。
+- 启动对账把中断的运行任务和外部效果未确认的准备任务标为孤儿时，也隔离状态审计副本。重排为待执行、人工取消仍要求写入审计，失败则整笔回滚。
+- [验证轮次](../../apps/scheduler/src/verify.ts)创建、完成、补证和终态恢复共用门禁审计。门禁只隔离旁证写入，证据读取和业务判定不变。[验证升级](../../apps/scheduler/src/verify-escalation.ts)依据 `finding.verification_escalation` 去重并计算 UTC 日额度，必须读写成功；缺失计数不能按零处理，读写失败时回滚本次决策。
+- [验证描述自动同步](../../apps/scheduler/src/verify-metadata.ts)依赖两份独立事实。[人工回退](09-interface-specs.md#证据绑定的元数据更正)需要原审计，因此描述更新与 `finding.verification_metadata.correct` 共用保存点。只有审计插入临时缩短锁等待。遇到上述可隔离的存储或锁错误时，两项写入一起回滚，保留原描述并按任务和记录 ID 告警，主终态与轮次继续提交。描述更新失败、审计缺少写入凭证、权限或结构错误仍回滚外层事务。人工修改和回退始终要求修改与审计一起提交。
+- Dispatcher 只对明确的数据库冲突和 `XX000` 有界重试结算事务，不重放执行器或销毁请求。未确认提交时告警并停止续租，保留资源等 Reaper 接管。已观测执行在失败事务内登记待收尾凭证，提交后按原归属清理，再推进计划和画布。进程中断后由 Reaper 接续。
+- 超时与租约扫描保持独立。执行截止已过时，普通停滞、在途工具停滞和租约扫描均让给超时扫描，即使租约仍有效。按 `started_at + timeout_sec` 推算截止、批次降级逐行处理或暂时跳过锁行时沿用同一判据。某个工具停滞任务结算失败后，本轮普通停滞扫描不会再次领取它。同一调度进程共享原 Job、Attempt 和沙箱的在途销毁；Reaper 在凭证中记录已成功的外部清理，重试画布收尾时跳过该步骤。
+
 ### PTY 清理事实与精确对账（#1143）
 
-宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与带唯一 `prepare_id` 的 pending 清理围栏，在事务外有界销毁沙箱（不跨销毁 I/O 持有 Canvas/Job/Lease 行锁，避免与 worker-plane 查询共享连接池时发生重入自锁），再以相同锁序重核同一份 pending 清理围栏与最新观测审计未变更后结清精确原终态 marker；围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 失败路径在标记终态前先对已观测沙箱执行围栏与事务外销毁，并在 `failExecution` 同事务内、Plan 推进前完成 `agent_run` 结算，避免将已确认清理的失败误判为 `unknown_external_effect`。仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
+宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与带唯一 `prepare_id` 的 pending 清理围栏，在事务外有界销毁沙箱（不跨销毁 I/O 持有 Canvas/Job/Lease 行锁，避免与 worker-plane 查询共享连接池时发生重入自锁），再以相同锁序重核同一份 pending 清理围栏与最新观测审计未变更后结清精确原终态 marker；围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 先提交 `failExecution`，再按上述流程清理已观测沙箱；计划推进等待清理结果。仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
 
 断点内存 materializer 复用封存端完整 manifest schema、路径与容量限制，逐文件及会话原始字节重验摘要，拒绝文件/目录前缀冲突并独立持有字节；不读取新 owner、不写入沙箱、不消费授权、不启动 CLI，无自动派发。
 

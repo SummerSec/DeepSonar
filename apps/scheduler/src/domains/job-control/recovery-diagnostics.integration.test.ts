@@ -399,16 +399,15 @@ test("waiting classification and recovery diagnostics expose the #1036 A/D opera
         "still-unsettled effects keep their settlement action");
       assert.ok(after.next_actions.some((a) => a.action === "inspect_usage"), "missing usage gets its own safe read entry");
 
-      // #2105 A2: historical waiting_human confirmed_platform_dead_end governed closeout
-      const { closeConfirmedPlatformDeadEndWaitingJob } = await import("../job-lifecycle/hub-platform-stop.js");
+      // #2105 A2: historical waiting_human confirmed_platform_dead_end governed closeout via real HTTP route
       const deadEndDiag = await app.inject({
         method: "GET", url: `/jobs/${stoppedJob}/recovery-diagnostics`, headers: adminHeaders,
       });
       assert.equal(deadEndDiag.statusCode, 200, deadEndDiag.body);
       const deadEndActions = (deadEndDiag.json() as { next_actions: Array<{ action: string; method?: string; path: string }> }).next_actions;
       assert.ok(
-        deadEndActions.some((a) => a.action === "cancel_dead_end_job" && a.method === "POST" && a.path === `/jobs/${stoppedJob}/cancel`),
-        "confirmed_platform_dead_end waiting_human without unresolved effects must offer cancel_dead_end_job",
+        deadEndActions.some((a) => a.action === "close_dead_end_job" && a.method === "POST" && a.path === `/jobs/${stoppedJob}/dead-end-closeout`),
+        "confirmed_platform_dead_end waiting_human without unresolved effects must offer close_dead_end_job",
       );
       for (const nonDeadEnd of [authorizationJob, businessJob, modelExhaustedJob, unconfirmedExhaustedJob]) {
         const res = await app.inject({
@@ -417,28 +416,46 @@ test("waiting classification and recovery diagnostics expose the #1036 A/D opera
         assert.equal(res.statusCode, 200, res.body);
         const actions = (res.json() as { next_actions: Array<{ action: string }> }).next_actions;
         assert.ok(
-          !actions.some((a) => a.action === "cancel_dead_end_job"),
-          `non-dead-end job ${nonDeadEnd} must not offer cancel_dead_end_job`,
+          !actions.some((a) => a.action === "close_dead_end_job"),
+          `non-dead-end job ${nonDeadEnd} must not offer close_dead_end_job`,
         );
       }
-      const refusedUnknown = await closeConfirmedPlatformDeadEndWaitingJob({ db: sql, jobId: authorizationJob });
-      assert.deepEqual({ closed: refusedUnknown.closed, reason: refusedUnknown.closed ? null : refusedUnknown.reason },
-        { closed: false, reason: "unresolved_effects_present" });
-      const refusedBusiness = await closeConfirmedPlatformDeadEndWaitingJob({ db: sql, jobId: businessJob });
-      assert.deepEqual({ closed: refusedBusiness.closed, reason: refusedBusiness.closed ? null : refusedBusiness.reason },
-        { closed: false, reason: "not_platform_dead_end" });
-      const refusedModel = await closeConfirmedPlatformDeadEndWaitingJob({ db: sql, jobId: modelExhaustedJob });
-      assert.deepEqual({ closed: refusedModel.closed, reason: refusedModel.closed ? null : refusedModel.reason },
-        { closed: false, reason: "not_platform_dead_end" });
-      const closedDeadEnd = await closeConfirmedPlatformDeadEndWaitingJob({
-        db: sql, jobId: stoppedJob, reason: "operator_closed_platform_dead_end",
+      const unauth = await app.inject({ method: "POST", url: `/jobs/${stoppedJob}/dead-end-closeout`, payload: {} });
+      assert.equal(unauth.statusCode, 401);
+      const operatorRes = await app.inject({
+        method: "POST", url: `/jobs/${stoppedJob}/dead-end-closeout`, headers: projectHeaders, payload: {},
       });
-      assert.equal(closedDeadEnd.closed, true);
+      assert.equal(operatorRes.statusCode, 403);
+      const refusedUnknown = await app.inject({
+        method: "POST", url: `/jobs/${authorizationJob}/dead-end-closeout`, headers: adminHeaders, payload: {},
+      });
+      assert.equal(refusedUnknown.statusCode, 409);
+      assert.equal(refusedUnknown.json().error_code, "UNRESOLVED_EFFECTS_PRESENT");
+      const refusedBusiness = await app.inject({
+        method: "POST", url: `/jobs/${businessJob}/dead-end-closeout`, headers: adminHeaders, payload: {},
+      });
+      assert.equal(refusedBusiness.statusCode, 409);
+      assert.equal(refusedBusiness.json().error_code, "NOT_PLATFORM_DEAD_END");
+      const refusedModel = await app.inject({
+        method: "POST", url: `/jobs/${modelExhaustedJob}/dead-end-closeout`, headers: adminHeaders, payload: {},
+      });
+      assert.equal(refusedModel.statusCode, 409);
+      assert.equal(refusedModel.json().error_code, "NOT_PLATFORM_DEAD_END");
+      const closedDeadEnd = await app.inject({
+        method: "POST",
+        url: `/jobs/${stoppedJob}/dead-end-closeout`,
+        headers: adminHeaders,
+        payload: { reason: "operator_closed_platform_dead_end" },
+      });
+      assert.equal(closedDeadEnd.statusCode, 200, closedDeadEnd.body);
+      assert.equal(closedDeadEnd.json().status, "cancelled");
       const [stoppedRow] = await sql`SELECT status FROM jobs WHERE id=${stoppedJob}`;
       assert.equal(String(stoppedRow.status), "cancelled");
-      const reclose = await closeConfirmedPlatformDeadEndWaitingJob({ db: sql, jobId: stoppedJob });
-      assert.deepEqual({ closed: reclose.closed, reason: reclose.closed ? null : reclose.reason },
-        { closed: false, reason: "not_waiting_human" });
+      const reclose = await app.inject({
+        method: "POST", url: `/jobs/${stoppedJob}/dead-end-closeout`, headers: adminHeaders, payload: {},
+      });
+      assert.equal(reclose.statusCode, 409);
+      assert.equal(reclose.json().error_code, "NOT_WAITING_HUMAN");
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (endSql) await endSql().catch(() => undefined);

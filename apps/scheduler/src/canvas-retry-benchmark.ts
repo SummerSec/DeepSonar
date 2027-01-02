@@ -10,7 +10,7 @@ const FK_INDEXES = [
   ["human_messages", "target_node_id", "human_messages_target_node_idx"],
 ] as const;
 
-export interface ExplainDeleteMetrics {
+export interface ExplainPlanMetrics {
   planning_ms: number;
   execution_ms: number;
   trigger_time_ms: number;
@@ -24,14 +24,21 @@ export interface ExplainDeleteMetrics {
 
 export interface CanvasRetryDeleteBenchmarkResult {
   pg_version: string;
+  target_nodes: number;
   unrelated_rows_per_table: number;
-  indexed: ExplainDeleteMetrics;
-  unindexed: ExplainDeleteMetrics;
+  indexed: {
+    fk_check: ExplainPlanMetrics;
+    delete_nodes: ExplainPlanMetrics;
+  };
+  unindexed: {
+    fk_check: ExplainPlanMetrics;
+    delete_nodes: ExplainPlanMetrics;
+  };
   lock_wait_unlocked_ms: number;
   lock_wait_contended_ms: number;
 }
 
-function summarizeExplainPlan(rawPlan: unknown): ExplainDeleteMetrics {
+function summarizeExplainPlan(rawPlan: unknown): ExplainPlanMetrics {
   const arr = Array.isArray(rawPlan) ? rawPlan : [];
   const top = (arr[0] ?? {}) as Record<string, unknown>;
   const rootPlan = (top.Plan ?? {}) as Record<string, unknown>;
@@ -73,17 +80,14 @@ function summarizeExplainPlan(rawPlan: unknown): ExplainDeleteMetrics {
 /**
  * #2105 B (#1036 P1-6): Reproducible offline synthetic large-canvas retry
  * DELETE EXPLAIN (ANALYZE, BUFFERS) benchmark using the real
- * `wipeCanvasRuntimeData` SQL statements (`DELETE FROM canvas_nodes WHERE canvas_id = $1`,
- * firing FK trigger checks on `canvas_edges` and `human_messages`).
- *
- * All synthetic data is inserted inside a rolled-back transaction (zero orphan
- * rows left even on a shared database). Lock contention is measured with a real
- * two-connection `FOR UPDATE` hold vs unlocked baseline.
+ * `wipeCanvasRuntimeData` SQL statement (`DELETE FROM canvas_nodes WHERE canvas_id = $1`)
+ * and keeping `fk_check` vs `delete_nodes` metrics strictly separate.
  */
 export async function runCanvasRetryDeleteBenchmark(
   db: SqlClient,
-  options: { unrelatedRowsPerTable?: number; lockHoldMs?: number } = {},
+  options: { targetNodes?: number; unrelatedRowsPerTable?: number; lockHoldMs?: number } = {},
 ): Promise<CanvasRetryDeleteBenchmarkResult> {
+  const targetNodes = options.targetNodes ?? 64;
   const unrelatedRows = options.unrelatedRowsPerTable ?? Number(process.env.CANVAS_RETRY_BENCH_ROWS || 10_000);
   const lockHoldMs = options.lockHoldMs ?? 80;
   if (!Number.isSafeInteger(unrelatedRows) || unrelatedRows < 1_000) {
@@ -93,7 +97,7 @@ export async function runCanvasRetryDeleteBenchmark(
   const [verRow] = await db`SELECT version() AS version`;
   const pgVersion = String(verRow?.version ?? "unknown");
 
-  // Measure real 2-connection lock wait on a tiny committed canvas row, cleaned up immediately.
+  // Measure real 2-connection lock wait on a tiny committed canvas row, cleaned up deterministically.
   const lockProjectId = randomUUID();
   const lockCanvasId = randomUUID();
   await db`INSERT INTO projects(id, name) VALUES(${lockProjectId}, 'bench-lock-project')`;
@@ -108,17 +112,13 @@ export async function runCanvasRetryDeleteBenchmark(
     });
     lockWaitUnlockedMs = performance.now() - tUnlocked;
 
-    let releaseHolder!: () => void;
     let holderAcquired!: () => void;
     const holderReady = new Promise<void>((resolve) => { holderAcquired = resolve; });
     const holderDone = db.begin(async (raw) => {
       const tx = raw as unknown as SqlClient;
       await tx.unsafe("SELECT id FROM canvases WHERE id = $1 FOR UPDATE", [lockCanvasId]);
       holderAcquired();
-      await new Promise<void>((resolve) => {
-        releaseHolder = resolve;
-        setTimeout(resolve, lockHoldMs);
-      });
+      await new Promise<void>((resolve) => setTimeout(resolve, lockHoldMs));
     });
     await holderReady;
     const tContended = performance.now();
@@ -128,16 +128,18 @@ export async function runCanvasRetryDeleteBenchmark(
       await tx.unsafe("SELECT id FROM canvases WHERE id = $1 FOR UPDATE", [lockCanvasId]);
     });
     lockWaitContendedMs = performance.now() - tContended;
-    releaseHolder();
     await holderDone;
   } finally {
-    await db`DELETE FROM canvases WHERE id = ${lockCanvasId}`.catch(() => undefined);
-    await db`DELETE FROM projects WHERE id = ${lockProjectId}`.catch(() => undefined);
+    await db`DELETE FROM canvases WHERE id = ${lockCanvasId}`;
+    await db`DELETE FROM projects WHERE id = ${lockProjectId}`;
   }
 
   // Run the entire synthetic fixture + EXPLAIN (ANALYZE, BUFFERS) inside a rolled-back transaction.
   const ROLLBACK_SENTINEL = Symbol("bench_rollback");
-  let captured: { indexed: ExplainDeleteMetrics; unindexed: ExplainDeleteMetrics } | null = null;
+  let captured: {
+    indexed: { fk_check: ExplainPlanMetrics; delete_nodes: ExplainPlanMetrics };
+    unindexed: { fk_check: ExplainPlanMetrics; delete_nodes: ExplainPlanMetrics };
+  } | null = null;
   try {
     await db.begin(async (raw) => {
       const tx = raw as unknown as SqlClient;
@@ -147,7 +149,6 @@ export async function runCanvasRetryDeleteBenchmark(
       const targetJobId = randomUUID();
       const otherJobId = randomUUID();
       const targetHumanId = randomUUID();
-      const targetNodeId = randomUUID();
       const otherHumanId = randomUUID();
       const otherNodeId = randomUUID();
 
@@ -158,9 +159,12 @@ export async function runCanvasRetryDeleteBenchmark(
               (${otherJobId}, ${projectId}, ${otherCanvasId}, 'explore', 'succeeded', '{}'::jsonb)`;
       await tx`INSERT INTO canvas_nodes(id, canvas_id, node_type, title)
         VALUES(${targetHumanId}, ${targetCanvasId}, 'human', 'bench-human'),
-              (${targetNodeId}, ${targetCanvasId}, 'analysis', 'bench-node'),
               (${otherHumanId}, ${otherCanvasId}, 'human', 'bench-other-human'),
               (${otherNodeId}, ${otherCanvasId}, 'analysis', 'bench-other-node')`;
+      // Populate target canvas with realistic multi-node scale (not a 2-node toy).
+      await tx`INSERT INTO canvas_nodes(id, canvas_id, node_type, title)
+        SELECT gen_random_uuid(), ${targetCanvasId}, 'analysis', 'bench-target-node-' || g
+        FROM generate_series(1, ${targetNodes}) AS g`;
       await tx`INSERT INTO canvas_edges(canvas_id, from_node_id, to_node_id, edge_type)
         SELECT ${otherCanvasId}, ${otherHumanId}::uuid, ${otherNodeId}::uuid, 'bench-unrelated'
         FROM generate_series(1, ${unrelatedRows})`;
@@ -169,9 +173,9 @@ export async function runCanvasRetryDeleteBenchmark(
         FROM generate_series(1, ${unrelatedRows})`;
       await tx.unsafe("ANALYZE canvas_edges; ANALYZE human_messages; ANALYZE canvas_nodes");
 
-      const probe = async (label: string): Promise<ExplainDeleteMetrics> => {
+      const probe = async (label: string) => {
         await tx.unsafe(`SAVEPOINT ${label}`);
-        const [row] = await tx.unsafe(
+        const [fkRow] = await tx.unsafe(
           "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1 FROM ONLY public.canvas_edges x WHERE from_node_id = $1 FOR KEY SHARE OF x",
           [targetHumanId],
         );
@@ -179,21 +183,11 @@ export async function runCanvasRetryDeleteBenchmark(
           "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) DELETE FROM canvas_nodes WHERE canvas_id = $1",
           [targetCanvasId],
         );
-        const fkMetrics = summarizeExplainPlan(row?.["QUERY PLAN"]);
-        const delMetrics = summarizeExplainPlan(delRow?.["QUERY PLAN"]);
+        const fk_check = summarizeExplainPlan(fkRow?.["QUERY PLAN"]);
+        const delete_nodes = summarizeExplainPlan(delRow?.["QUERY PLAN"]);
         await tx.unsafe(`ROLLBACK TO SAVEPOINT ${label}`);
         await tx.unsafe(`RELEASE SAVEPOINT ${label}`);
-        return {
-          planning_ms: fkMetrics.planning_ms + delMetrics.planning_ms,
-          execution_ms: fkMetrics.execution_ms + delMetrics.execution_ms,
-          trigger_time_ms: delMetrics.trigger_time_ms,
-          trigger_count: delMetrics.trigger_count,
-          shared_hit_blocks: fkMetrics.shared_hit_blocks + delMetrics.shared_hit_blocks,
-          shared_read_blocks: fkMetrics.shared_read_blocks + delMetrics.shared_read_blocks,
-          index_names: [...new Set([...fkMetrics.index_names, ...delMetrics.index_names])].sort(),
-          uses_index: fkMetrics.uses_index,
-          has_seq_scan: fkMetrics.has_seq_scan,
-        };
+        return { fk_check, delete_nodes };
       };
 
       const indexed = await probe("bench_indexed");
@@ -210,6 +204,7 @@ export async function runCanvasRetryDeleteBenchmark(
 
   return {
     pg_version: pgVersion,
+    target_nodes: targetNodes,
     unrelated_rows_per_table: unrelatedRows,
     indexed: captured!.indexed,
     unindexed: captured!.unindexed,

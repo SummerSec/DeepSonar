@@ -331,17 +331,21 @@ test("HTTP 完成回执与真实执行器结算", { skip: !process.env.TEST_DATA
             diagnostic: { source: "opensandbox_pty", phase: "stream", termination: "process_exit", host_kill_requested: false,
               exit_frame: { type: "exit", exit_code: 0, valid: true, observed_after_termination: false },
               websocket_close: null, websocket_error: null, close_requested: true, connection_lifetime_ms: 100 } });
-          const prepared = await cleanup.destroyObservedRuntimeBeforeFail(sql, { destroy: async () => {} }, owner);
-          assert.ok(prepared);
-          await sql.begin(async raw => {
+          const job = await sql.begin(async raw => {
             const tx = asSqlExecutor(raw);
             await core.lockCanvasForConvergence(tx, canvasId);
             const failed = await createSqlJobLifecycleApplication(tx).failExecution(fx.jobId, fx.attemptId, failure.message, { reason: failure.reason });
             assert.ok(failed);
-            const job = { ...failed, canvas_id: canvasId };
-            await core.advanceCanvasAfterTerminalJob(tx, job, "failed");
+            const terminal = { ...failed, canvas_id: canvasId };
+            await core.advanceCanvasAfterTerminalJob(tx, terminal, "failed");
             assert.equal((await tx`SELECT id FROM jobs WHERE canvas_id=${canvasId} AND status='pending'`).length, 0, "未知效果禁止唤醒");
-            assert.equal(await cleanup.finishObservedRuntimeCleanupInTx(tx, prepared), "confirmed");
+            return terminal;
+          });
+          // 先提交终态，再在事务外确认原沙箱已清理，最后验证重复推进只唤醒一次。
+          assert.equal(await cleanup.destroyObservedRuntime(sql, { destroy: async () => {} }, owner), true);
+          await sql.begin(async raw => {
+            const tx = asSqlExecutor(raw);
+            await core.lockCanvasForConvergence(tx, canvasId);
             await core.advanceCanvasAfterTerminalJob(tx, job, "failed");
             await core.advanceCanvasAfterTerminalJob(tx, job, "failed");
           });

@@ -7,7 +7,7 @@ import { runCanvasRetryDeleteBenchmark } from "./canvas-retry-benchmark.js";
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
 test(
-  "#2105 B: large-canvas retry DELETE EXPLAIN (ANALYZE, BUFFERS) uses FK indexes, reports Triggers, and measures real lock wait",
+  "#2105 B: large-canvas retry DELETE EXPLAIN (ANALYZE, BUFFERS) keeps fk_check and delete_nodes separate, reports Triggers, and measures real lock wait",
   { skip: !testDatabaseUrl ? "TEST_DATABASE_URL is not set" : false },
   async () => {
     const adminUrl = new URL(testDatabaseUrl!);
@@ -26,18 +26,23 @@ test(
       endSql = () => sql.end({ timeout: 5 });
       await migrate();
 
-      const result = await runCanvasRetryDeleteBenchmark(sql, { unrelatedRowsPerTable: 10_000, lockHoldMs: 80 });
+      const result = await runCanvasRetryDeleteBenchmark(sql, {
+        targetNodes: 64,
+        unrelatedRowsPerTable: 10_000,
+        lockHoldMs: 80,
+      });
       console.log("[canvas-retry-benchmark]", JSON.stringify(result));
+      assert.equal(result.target_nodes, 64);
       assert.equal(result.unrelated_rows_per_table, 10_000);
-      assert.ok(result.indexed.index_names.includes("canvas_edges_from_node_idx"),
-        `expected canvas_edges_from_node_idx in ${JSON.stringify(result.indexed.index_names)}`);
-      assert.equal(result.indexed.has_seq_scan, false, "indexed FK check must not fall back to Seq Scan");
-      assert.equal(result.unindexed.has_seq_scan, true, "unindexed baseline must confirm Seq Scan");
-      assert.ok(result.indexed.trigger_count > 0, "DELETE FROM canvas_nodes must record FK Triggers in EXPLAIN output");
+      assert.ok(result.indexed.fk_check.index_names.includes("canvas_edges_from_node_idx"),
+        `expected canvas_edges_from_node_idx in ${JSON.stringify(result.indexed.fk_check.index_names)}`);
+      assert.equal(result.indexed.fk_check.has_seq_scan, false, "indexed FK check must not fall back to Seq Scan");
+      assert.equal(result.unindexed.fk_check.has_seq_scan, true, "unindexed FK check baseline must confirm Seq Scan");
+      assert.ok(result.indexed.delete_nodes.trigger_count > 0, "DELETE FROM canvas_nodes must record FK Triggers");
       assert.ok(
-        result.indexed.shared_hit_blocks + result.indexed.shared_read_blocks
-          < result.unindexed.shared_hit_blocks + result.unindexed.shared_read_blocks,
-        "indexed path must touch strictly fewer buffer blocks than unindexed path",
+        result.indexed.fk_check.shared_hit_blocks + result.indexed.fk_check.shared_read_blocks
+          < result.unindexed.fk_check.shared_hit_blocks + result.unindexed.fk_check.shared_read_blocks,
+        "indexed FK check must touch strictly fewer buffer blocks than unindexed FK check",
       );
       assert.ok(
         result.lock_wait_contended_ms > result.lock_wait_unlocked_ms,

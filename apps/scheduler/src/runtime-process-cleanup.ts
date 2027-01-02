@@ -3,6 +3,7 @@ import type { SandboxRunner } from "@deepsonar/runtime-sandbox";
 import { recordDurableSystemAudit } from "./audit.js";
 import { lockCanvasForConvergence } from "./core.js";
 import { sql } from "./db.js";
+import { asSqlExecutor } from "./db-types.js";
 import { revokeOldRuntimeGrants } from "./domains/job-control/rerun.js";
 import { pauseHumanExecutionClock } from "./domains/job-control/human-continuation-clock.js";
 import { readRuntimeProcessEvidence } from "./runtime-process-evidence.js";
@@ -12,24 +13,13 @@ import { warnSwallowedError } from "./safe-error-log.js";
 
 type Owner = { jobId: string; attemptId: string; sandboxId: string };
 const TERMINAL = ["succeeded", "failed", "timeout", "cancelled", "orphan"];
-const ACTIVE_FOR_FAIL = ["claimed", "provisioning", "running"];
 export const PROCESS_DESTROY_TIMEOUT_MS = 25_000;
 
 export type RuntimeDestroyOutcome = "confirmed" | "timeout" | "destroy_failed";
-export type ObservedRuntimeCleanupFinishStatus = "confirmed" | "failed" | "stale";
-
-export interface PreparedObservedRuntimeCleanup {
-  owner: Owner;
-  outcome: RuntimeDestroyOutcome;
-  effectId: string;
-  observationAuditId: string;
-  prepareId: string;
-}
-
 function matchesPreparedCleanupFence(
   effect: { effect_id?: unknown; intent_json?: unknown },
   latestObservationAuditId: string,
-  prepared: Pick<PreparedObservedRuntimeCleanup, "owner" | "effectId" | "observationAuditId" | "prepareId">,
+  prepared: { owner: Owner; effectId: string; observationAuditId: string; prepareId: string },
 ): boolean {
   if (String(effect.effect_id) !== prepared.effectId) return false;
   if (latestObservationAuditId !== prepared.observationAuditId) return false;
@@ -47,21 +37,20 @@ function matchesPreparedCleanupFence(
     && fence?.prepare_id === prepared.prepareId;
 }
 
-async function lockOwnerRecords(tx: typeof sql, owner: Owner, allowedJobStatuses: readonly string[], requireActiveAttempt: boolean) {
+async function lockOwner(tx: typeof sql, owner: Owner) {
+  const [locator] = await tx`SELECT canvas_id FROM jobs WHERE id=${owner.jobId}`;
+  if (!locator || !await lockCanvasForConvergence(tx, locator.canvas_id)) return null;
+  await lockContinuationBudget(tx, owner.jobId, false);
   const [job] = await tx`SELECT project_id,status,canvas_id,sandbox_id FROM jobs WHERE id=${owner.jobId} FOR NO KEY UPDATE`;
-  if (!job || !allowedJobStatuses.includes(String(job.status)) || job.sandbox_id !== owner.sandboxId) return null;
+  if (!job || job.canvas_id !== locator.canvas_id || !TERMINAL.includes(String(job.status)) || job.sandbox_id !== owner.sandboxId) return null;
   const [attempt] = await tx`SELECT id,attempt_no,status,sandbox_id FROM job_attempts
     WHERE job_id=${owner.jobId} ORDER BY attempt_no DESC LIMIT 1 FOR NO KEY UPDATE`;
-  const attemptMatches = requireActiveAttempt
-    ? attempt?.status === "active"
-    : Boolean(attempt && TERMINAL.includes(String(attempt.status)) && attempt.status === job.status);
-  if (!attempt || String(attempt.id) !== owner.attemptId || !attemptMatches || attempt.sandbox_id !== owner.sandboxId) return null;
+  if (!attempt || String(attempt.id) !== owner.attemptId || attempt.status !== job.status || attempt.sandbox_id !== owner.sandboxId) return null;
   const [effect] = await tx`SELECT id,effect_id,status,settlement_json,intent_json FROM job_attempt_effects
     WHERE job_id=${owner.jobId} AND attempt_id=${owner.attemptId} AND effect_kind='agent_run'
       AND effect_id=${`agent_run:${Number(attempt.attempt_no)}`}
       AND resource_identity_json->>'sandbox_id'=${owner.sandboxId} FOR UPDATE`;
   if (!effect) return null;
-  if (requireActiveAttempt && effect.status !== "effect_pending") return null;
   const evidence = await readRuntimeProcessEvidence(tx, owner.jobId, String(job.project_id));
   const observation = evidence.find(row => row.observation.attempt_id === owner.attemptId
     && row.observation.effect_id === effect.effect_id && row.observation.sandbox_id === owner.sandboxId);
@@ -69,15 +58,6 @@ async function lockOwnerRecords(tx: typeof sql, owner: Owner, allowedJobStatuses
   const [lease] = await tx`SELECT job_id,attempt_id FROM worker_sandbox_leases WHERE sandbox_id=${owner.sandboxId} FOR UPDATE`;
   if (lease && (lease.job_id !== owner.jobId || lease.attempt_id !== owner.attemptId)) return null;
   return { job, attempt, effect, observation };
-}
-
-async function lockOwner(tx: typeof sql, owner: Owner, allowedJobStatuses: readonly string[] = TERMINAL, requireActiveAttempt = false) {
-  const [locator] = await tx`SELECT canvas_id FROM jobs WHERE id=${owner.jobId}`;
-  if (!locator || !await lockCanvasForConvergence(tx, locator.canvas_id)) return null;
-  await lockContinuationBudget(tx, owner.jobId, false);
-  const state = await lockOwnerRecords(tx, owner, allowedJobStatuses, requireActiveAttempt);
-  if (!state || state.job.canvas_id !== locator.canvas_id) return null;
-  return state;
 }
 
 async function destroySandboxBounded(
@@ -135,67 +115,26 @@ async function settleObservedRuntimeCleanupInTx(
   return true;
 }
 
-/**
- * Dispatcher failure path: fence and destroy an observed sandbox BEFORE marking the Job terminal,
- * so the terminal transaction settles `agent_run` atomically prior to advancing Plan/Canvas and
- * never holds DB row locks across sandbox destruction IO.
- */
-export async function destroyObservedRuntimeBeforeFail(
-  db: typeof sql,
-  runner: Pick<SandboxRunner, "destroy">,
-  owner: Owner,
-  timeoutMs = PROCESS_DESTROY_TIMEOUT_MS,
-): Promise<PreparedObservedRuntimeCleanup | null> {
-  const prepareId = randomUUID();
-  const prepared = await db.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
-    const state = await lockOwner(tx, owner, ACTIVE_FOR_FAIL, true);
-    if (!state) return null;
-    await revokeOldRuntimeGrants(tx, owner.jobId, "runtime-process-cleanup");
-    await tx`UPDATE job_attempt_effects SET intent_json=intent_json || ${tx.json({ host_cleanup: {
-      schema: "deepsonar.runtime-cleanup/v1", sandbox_id: owner.sandboxId,
-      attempt_id: owner.attemptId, observation_audit_id: String(state.observation.audit_id),
-      prepare_id: prepareId, state: "pending",
-    } })},updated_at=clock_timestamp() WHERE id=${state.effect.id}`;
-    return { effectId: String(state.effect.effect_id), observationAuditId: String(state.observation.audit_id) };
-  });
-  if (!prepared) return null;
-  const outcome = await destroySandboxBounded(runner, owner.sandboxId, timeoutMs);
-  return { owner, outcome, effectId: prepared.effectId, observationAuditId: prepared.observationAuditId, prepareId };
-}
+// Dispatcher、Reaper 与周期对账可能同时看见同一终态。共享正在执行的销毁，不缓存失败结果。
+const destroying = new Map<string, Promise<boolean>>();
 
-/** Caller already holds Canvas -> ContinuationBudget -> Job -> Attempt locks in canonical order. */
-export async function finishObservedRuntimeCleanupInTx(
-  tx: typeof sql,
-  prepared: PreparedObservedRuntimeCleanup,
-): Promise<ObservedRuntimeCleanupFinishStatus> {
-  const state = await lockOwnerRecords(tx, prepared.owner, TERMINAL, false);
-  if (!state || !matchesPreparedCleanupFence(state.effect, String(state.observation.audit_id), prepared)) {
-    return "stale";
-  }
-  const settled = await settleObservedRuntimeCleanupInTx(
-    tx,
-    {
-      projectId: String(state.job.project_id),
-      attemptStatus: String(state.attempt.status),
-      effectRowId: String(state.effect.id),
-      effectId: String(state.effect.effect_id),
-      observationAuditId: prepared.observationAuditId,
-    },
-    prepared.owner,
-    prepared.outcome,
-  );
-  return settled ? "confirmed" : "failed";
-}
-
-/** New host observations only. A terminal label or a PTY DELETE alone cannot settle a run. */
 export async function destroyObservedRuntime(db: typeof sql, runner: Pick<SandboxRunner, "destroy">, owner: Owner,
   timeoutMs = PROCESS_DESTROY_TIMEOUT_MS): Promise<boolean> {
+  const key = `${owner.jobId}:${owner.attemptId}:${owner.sandboxId}`;
+  const pending = destroying.get(key);
+  if (pending) return pending;
+  const task = destroyOwnedRuntime(db, runner, owner, timeoutMs);
+  destroying.set(key, task);
+  try { return await task; } finally { destroying.delete(key); }
+}
+
+async function destroyOwnedRuntime(db: typeof sql, runner: Pick<SandboxRunner, "destroy">, owner: Owner,
+  timeoutMs: number): Promise<boolean> {
   // Commit the fence before IO. Worker release and orphan cleanup retain this exact
   // owner even if destroy succeeds but the final SQL commit fails or times out.
   const prepareId = randomUUID();
   const prepared = await db.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     const state = await lockOwner(tx, owner);
     if (!state) return null;
     await revokeOldRuntimeGrants(tx, owner.jobId, "runtime-process-cleanup");
@@ -212,7 +151,7 @@ export async function destroyObservedRuntime(db: typeof sql, runner: Pick<Sandbo
   // self-deadlock under pool pressure while blocking unrelated Canvas/Gateway traffic.
   const outcome = await destroySandboxBounded(runner, owner.sandboxId, timeoutMs);
   return db.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
+    const tx = asSqlExecutor(raw);
     const state = await lockOwner(tx, owner);
     if (!state || !matchesPreparedCleanupFence(state.effect, String(state.observation.audit_id), { owner, ...prepared, prepareId })) {
       return false;
