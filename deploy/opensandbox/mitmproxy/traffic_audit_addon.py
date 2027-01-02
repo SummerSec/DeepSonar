@@ -1285,42 +1285,7 @@ _TRANSPORT_SAMPLE_MAX_BYTES = 4096
 
 def parse_egress_trace_line(line: str) -> dict[str, Any] | None:
     """Parse one plain-text line from OpenSandbox `egress-trace -no-color` into normalized metadata."""
-    text = (line or "").strip()
-    if not text:
-        return None
-    parts = text.split()
-    if len(parts) < 3:
-        return None
-    kind = parts[1].upper()
-    if kind == "FLOW":
-        endpoint = parts[2]
-        host = endpoint
-        port: int | None = None
-        if endpoint.startswith("[") and "]:" in endpoint:
-            h, p = endpoint[1:].rsplit("]:", 1)
-            host = h
-            port = int(p) if p.isdigit() else None
-        elif ":" in endpoint:
-            h, p = endpoint.rsplit(":", 1)
-            host = h
-            port = int(p) if p.isdigit() else None
-        state = parts[3] if len(parts) > 3 else ""
-        detail = " ".join(parts[4:]) if len(parts) > 4 else ""
-        return {
-            "event": "flow",
-            "target_host": host,
-            "target_port": port,
-            "state": state,
-            "detail": detail,
-            "protocol": "doh_dot" if port == 853 else "tcp",
-        }
-    if kind in ("LEASE+", "DENY"):
-        detail = " ".join(parts[2:])
-        return {
-            "event": "lease" if kind == "LEASE+" else "deny",
-            "detail": detail,
-        }
-    return None
+    return _load_egress_trace_tailer_module().parse_egress_trace_line(line)
 
 
 def _load_shipper_errors_module() -> Any:
@@ -1964,16 +1929,26 @@ class _SchedulerIngestShipper:
                 self._drained.set()
             return False
 
+    def record_external_drop(self, message: str) -> None:
+        with self._lock:
+            self._pending_dropped += 1; self._total_dropped += 1; self._last_error = message; self._drained.clear()
+        self._wakeup.set()
+
     def _run_loop(self) -> None:
         while not self._stop.is_set():
-            did_work = self._drain_once()
-            if did_work:
-                continue
-            self._wakeup.wait(timeout=self._poll_interval_s)
-            self._wakeup.clear()
-        # Final best-effort drain on shutdown.
-        while self._drain_once():
-            pass
+            if not self._drain_once(): self._wakeup.wait(timeout=self._poll_interval_s); self._wakeup.clear()
+        while self._drain_once(): pass
+
+def _load_egress_trace_tailer_module() -> Any:
+    try:
+        import egress_trace_tailer as mod  # type: ignore[import-not-found]
+        return mod
+    except ImportError:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("egress_trace_tailer", Path(__file__).resolve().with_name("egress_trace_tailer.py"))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        return mod
 
 
 class DeepSonarTrafficAuditAddon:
@@ -2005,6 +1980,7 @@ class DeepSonarTrafficAuditAddon:
         ws_segment_frames: int | None = None,
         ws_segment_bytes: int | None = None,
         blob_spill_threshold_bytes: int | None = None,
+        egress_trace_log_path: str | None = None,
     ) -> None:
         self._response_factory = response_factory
         self._async_session_factory = async_session_factory
@@ -2093,6 +2069,15 @@ class DeepSonarTrafficAuditAddon:
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE") or None
         )
         self.agent_role = agent_role or os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_AGENT_ROLE", "unknown")
+        self._record_lock = threading.RLock()
+        self._tailer_lock = threading.Lock()
+        self._shipper_ready = False
+        self._egress_trace_log_path: str | None = (
+            str(egress_trace_log_path).strip()
+            if egress_trace_log_path is not None and str(egress_trace_log_path).strip()
+            else (os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_EGRESS_TRACE_LOG") or "").strip() or None
+        )
+        self._egress_trace_tailer: Any = None
         if resolved_cfg_path:
             self._try_load_initial_sidecar_config(resolved_cfg_path)
 
@@ -2127,6 +2112,7 @@ class DeepSonarTrafficAuditAddon:
                 retry_delays_s=shipper_retry_delays_s,
             )
             self._shipper.start()
+        self._shipper_ready = True
 
     def _try_load_initial_sidecar_config(self, cfg_path: str) -> None:
         try:
@@ -2182,6 +2168,8 @@ class DeepSonarTrafficAuditAddon:
                 s = str(h).strip().lower()
                 if s:
                     self.gateway_hosts.add(s)
+        if self._shipper_ready:
+            self._ensure_egress_trace_tailer()
 
     def _can_retain_tls_failure_request_payload(self, traffic_class: str) -> bool:
         return (
@@ -2233,19 +2221,19 @@ class DeepSonarTrafficAuditAddon:
         *,
         raw_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        record["seq"] = self.seq
-        self.seq += 1
-        if not self._capture_enabled:
+        with self._record_lock:
+            record["seq"] = self.seq
+            self.seq += 1
+            if not self._capture_enabled:
+                return record
+            try:
+                with self.manifest_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            except OSError:
+                pass
+            if self._shipper is not None:
+                self._shipper.enqueue(record, raw_payload=raw_payload)
             return record
-        try:
-            with self.manifest_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
-            # Local manifest write error must not prevent shipping to Scheduler.
-            pass
-        if self._shipper is not None:
-            self._shipper.enqueue(record, raw_payload=raw_payload)
-        return record
 
     def _base_record(
         self,
@@ -2783,9 +2771,24 @@ class DeepSonarTrafficAuditAddon:
         })
         return self._append_record(rec, raw_payload=shipper_payload if shipper_payload is not None else payload)
 
+    def _ensure_egress_trace_tailer(self) -> None:
+        with self._tailer_lock:
+            if not self._shipper_ready or not self._capture_enabled or not self._egress_trace_log_path or self._egress_trace_tailer is not None:
+                return
+            on_error = (lambda exc: self._shipper.record_external_drop(f"egress_trace_error:{exc}")) if self._shipper is not None else None
+            self._egress_trace_tailer = _load_egress_trace_tailer_module().EgressTraceTailer(self._egress_trace_log_path, self.record_egress_trace_line, on_error=on_error)
+            self._egress_trace_tailer.start()
+
+    def _close_egress_trace_tailer(self) -> None:
+        with self._tailer_lock:
+            tailer, self._egress_trace_tailer = self._egress_trace_tailer, None
+        if tailer is not None:
+            tailer.close()
+
     def running(self) -> None:
         if not (self._capture_enabled or self._impersonation_enabled):
             return
+        self._ensure_egress_trace_tailer()
         try:
             options = getattr(__import__("mitmproxy"), "ctx").options
         except Exception:
@@ -2985,12 +2988,14 @@ class DeepSonarTrafficAuditAddon:
                 await _close_async_session(bucket[0])
 
     async def aclose(self) -> None:
+        self._close_egress_trace_tailer()
         await self._close_impersonate_sessions()
         await self._stream_bridge.aclose()
         if self._shipper is not None:
             self._shipper.close()
 
     def done(self) -> None:
+        self._close_egress_trace_tailer()
         if self._shipper is not None:
             self._shipper.close()
         try:
@@ -3140,19 +3145,16 @@ class DeepSonarTrafficAuditAddon:
         parsed = parse_egress_trace_line(line)
         if not parsed or parsed.get("event") != "flow":
             return None
-        host = parsed.get("target_host")
-        port = parsed.get("target_port")
-        protocol = parsed.get("protocol", "tcp")
+        host, port, protocol = parsed.get("target_host"), parsed.get("target_port"), parsed.get("protocol", "tcp")
+        observed_ip, via_proxy = _load_egress_trace_tailer_module().normalize_egress_trace_target_ip(host)
         rec = self._base_record(
             traffic_class="dns" if protocol == "doh_dot" else "other",
-            protocol=protocol,
-            capture_status="plaintext_unavailable" if protocol == "doh_dot" else "complete",
-            target_host=host,
-            target_port=port,
-            visibility_reason="egress_trace_metadata_only",
-            observed_proxy_entry="opensandbox:egress-trace",
-            observed_target_ip=host,
+            protocol=protocol, capture_status="plaintext_unavailable" if protocol == "doh_dot" else "complete",
+            target_host=host, target_port=port, visibility_reason="egress_trace_metadata_only",
+            observed_proxy_entry="opensandbox:egress-trace", observed_target_ip=observed_ip,
         )
+        if via_proxy:
+            rec["path_evidence"]["via_upstream_proxy"] = True
         rec["summary"] = {"egress_trace_state": parsed.get("state"), "egress_trace_detail": parsed.get("detail")}
         return self._append_record(rec)
 
