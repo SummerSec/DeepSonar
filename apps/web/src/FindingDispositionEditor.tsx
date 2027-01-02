@@ -3,6 +3,7 @@ import { api, type FindingDispositionChange, type FindingSummary } from "./api";
 import { SearchableSelect } from "./SearchableSelect";
 import type { SelectOption } from "./searchable-select-model";
 import { DISPOSITION_OPTIONS } from "./ui";
+import { isAccessDeniedError } from "./workbench-report-polling";
 
 function dispositionActiveStyle(value: string): string {
   if (value === "confirmed_vuln" || value === "resolved") {
@@ -23,16 +24,17 @@ function dispositionActiveStyle(value: string): string {
 type DispositionProps = {
   finding: FindingSummary;
   busy: boolean;
-  onChange: (change: FindingDispositionChange) => Promise<boolean>;
+  onChange: (change: FindingDispositionChange) => Promise<string | null>;
+  onReadDenied: () => void;
 };
 
-function DuplicatePicker({ finding, busy, onChange, onClose, onRetry }: DispositionProps & {
+function DuplicatePicker({ finding, busy, onChange, onReadDenied, onClose, onRetry }: DispositionProps & {
   onClose: () => void;
   onRetry: () => void;
 }) {
   const [options, setOptions] = useState<SelectOption[] | "error" | null>(null);
   const [target, setTarget] = useState("");
-  const [saveFailed, setSaveFailed] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -40,17 +42,20 @@ function DuplicatePicker({ finding, busy, onChange, onClose, onRetry }: Disposit
       if (controller.signal.aborted) return;
       setOptions(items.filter(item => item.project_id === finding.project_id && item.id !== finding.id)
         .map(item => ({ value: item.id, label: item.title, hint: [item.canvas_title, item.id.slice(0, 8)].filter(Boolean).join(" · ") })));
-    }).catch(() => {
-      if (!controller.signal.aborted) setOptions("error");
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      if (isAccessDeniedError(error)) onReadDenied();
+      else setOptions("error");
     });
     return () => controller.abort();
-  }, [finding.id, finding.project_id]);
+  }, [finding.id, finding.project_id, onReadDenied]);
 
   const saveDuplicate = async () => {
     if (!target || busy) return;
-    setSaveFailed(false);
-    if (await onChange({ disposition: "duplicate", duplicate_of: target })) onClose();
-    else setSaveFailed(true);
+    setSaveError(null);
+    const error = await onChange({ disposition: "duplicate", duplicate_of: target });
+    if (error) setSaveError(error);
+    else onClose();
   };
   return <div className="mt-2 space-y-2 text-[12px]">
     {options === null && <p role="status">正在加载关联记录…</p>}
@@ -58,9 +63,9 @@ function DuplicatePicker({ finding, busy, onChange, onClose, onRetry }: Disposit
     {Array.isArray(options) && (options.length === 0 ? <p role="status">当前项目没有相似记录</p>
       : <fieldset disabled={busy} className="min-w-0">
         <SearchableSelect className="flex w-full min-w-0 flex-col gap-1" label="关联原记录" placeholder="选择原记录" options={options} value={target}
-          onChange={value => { setTarget(value); setSaveFailed(false); }} />
+          onChange={value => { setTarget(value); setSaveError(null); }} />
       </fieldset>)}
-    {saveFailed && <p role="alert" className="text-[var(--badge-failed)]">未能保存重复标记。请检查关联记录后重试。</p>}
+    {saveError && <p role="alert" className="text-[var(--badge-failed)]">{saveError}</p>}
     <div className="flex items-center gap-3">
       {Array.isArray(options) && options.length > 0 && <button type="button" disabled={!target} aria-disabled={!target || busy}
         className="rounded-lg bg-[var(--surface-selected)] px-2.5 py-1.5 text-[var(--text-strong)] disabled:opacity-50"
@@ -70,7 +75,7 @@ function DuplicatePicker({ finding, busy, onChange, onClose, onRetry }: Disposit
   </div>;
 }
 
-export function FindingDispositionEditor({ finding, busy, note, onNoteChange, onChange }: DispositionProps & {
+export function FindingDispositionEditor({ finding, busy, note, onNoteChange, onChange, onReadDenied }: DispositionProps & {
   note: string;
   onNoteChange: (note: string) => void;
 }) {
@@ -116,7 +121,7 @@ export function FindingDispositionEditor({ finding, busy, note, onNoteChange, on
       })}
     </div>
     {pickerAttempt !== null && <DuplicatePicker key={pickerAttempt} finding={finding} busy={busy} onChange={onChange}
-      onRetry={() => setPickerAttempt(pickerAttempt + 1)} onClose={() => setPickerAttempt(null)} />}
+      onReadDenied={onReadDenied} onRetry={() => setPickerAttempt(pickerAttempt + 1)} onClose={() => setPickerAttempt(null)} />}
     <textarea
       disabled={busy}
       value={note}

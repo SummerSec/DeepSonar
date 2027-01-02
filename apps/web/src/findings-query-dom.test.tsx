@@ -335,13 +335,112 @@ test("重复处置在风险汇总、列表和筛选器中使用同一中文名�
   }
 });
 
+const target = { ...finding("target-a"), title: "原始记录", canvas_title: "另一任务" };
+function dispositionDetail(id: string, saved: boolean): FindingDetail {
+  return {
+    verification_control: null,
+    finding: { ...finding(id), raw_json: {}, source_job_type: "analyze", source_job_status: "succeeded",
+      disposition: saved ? "duplicate" : "open", duplicate_of: saved ? target.id : null, disposition_note: "同一问题" },
+    verification_jobs: [], verification_rounds: [], source_events: [],
+    trace: {
+      source: { job_id: "job-a", job_type: "analyze", job_status: "succeeded", node_id: null,
+        job_node_id: null, canvas_id: "task-a", at: "2026-01-01T00:00:00.000Z" },
+      evidence: { review: [], test: [] }, rounds: [], intents: [], hubs: [],
+      flow: { nodes: [], edges: [] }, gaps: [], node_ids: [], edge_ids: [],
+    },
+    disposition_history: saved ? [{ disposition: "duplicate", by: "经办人", at: null, note: null, evidence: [] }] : [],
+    derived_from_findings: [{ ...target, canvas_id: null, disposition: "duplicate" }],
+  };
+}
+
+function dispositionButton(label: string) {
+  const found = Array.from(document.querySelectorAll("button")).find(item => item.textContent === label);
+  assert.ok(found, label);
+  return found;
+}
+
+for (const deniedAt of ["详情", "关联记录"]) {
+  test(`#2102 保存后刷新失败只重读，${deniedAt}拒绝读取时清除详情和草稿`, async () => {
+    const env = await setup();
+    const original = { finding: api.finding, findingDuplicates: api.findingDuplicates, setFindingDisposition: api.setFindingDisposition };
+    const pending = deferred<FindingDetail>();
+    let writes = 0;
+    let reads = 0;
+    let staleSignal: AbortSignal | undefined;
+    const denied = (status: number) => Object.assign(new Error("私有错误信息"), { status });
+    api.finding = async (id, signal) => {
+      reads++;
+      if (reads === 1 || reads === 3) throw denied(503);
+      if (reads === 4 && deniedAt === "关联记录") {
+        staleSignal = signal;
+        return pending.promise;
+      }
+      if (reads === 6) throw denied(403);
+      return dispositionDetail(id, reads > 2);
+    };
+    api.findingDuplicates = async () => {
+      if (deniedAt === "关联记录") throw denied(401);
+      return { items: [target] };
+    };
+    api.setFindingDisposition = async (id, change) => {
+      if (++writes === 2) throw new ApiRequestError({ method: "PATCH", path: "/findings/source/disposition", status: 403 });
+      return { ...finding(id), ...change };
+    };
+    const click = (label: string) => act(async () => dispositionButton(label).click());
+    const text = () => document.body.textContent ?? "";
+    try {
+      await act(async () => env.root.render(<MemoryRouter><ConfirmDialogProvider>
+        <FindingDetailPanel findingId="source" onClose={() => {}} />
+      </ConfirmDialogProvider></MemoryRouter>));
+      assert.match(text(), /暂时无法读取详情/);
+      assert.doesNotMatch(text(), /加载中|私有错误信息|无权/);
+      await click("重新读取");
+      assert.equal(document.activeElement?.tagName, "H1", "重试按钮移除后，焦点仍在详情中");
+      await click("接受");
+      assert.match(text(), /处置已保存，详情刷新失败/);
+      assert.doesNotMatch(text(), /状态已更新|未能保存/);
+      await click("重新读取");
+      assert.equal(writes, 1, "重试只读请求，不能重放写入");
+      await click("重复（已提交）");
+      if (deniedAt === "关联记录") {
+        assert.ok(staleSignal?.aborted);
+        await act(async () => pending.resolve(dispositionDetail("过期响应", true)));
+      } else {
+        assert.doesNotMatch(text(), /刷新失败/);
+        const note = document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="状态备注"]')!;
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(note, "临时备注");
+          note.dispatchEvent(new window.Event("input", { bubbles: true }));
+        });
+        const picker = document.querySelector<HTMLButtonElement>('[aria-label="关联原记录"]')!;
+        await act(async () => picker.click());
+        await act(async () => document.querySelector<HTMLButtonElement>('[role="option"]')!.click());
+        await click("确认标记重复");
+        assert.equal(reads, 5, "拒绝写入后单独核实读取权限");
+        assert.equal(note.value, "临时备注");
+        assert.match(picker.textContent ?? "", /原始记录/);
+        assert.match(text(), /当前无权修改处置/);
+        assert.doesNotMatch(text(), /未能保存重复标记|无权查看此记录/);
+        await click("确认标记重复");
+        assert.match(text(), /处置已保存/);
+      }
+      assert.match(text(), /无权查看此记录/);
+      assert.equal(document.activeElement?.textContent, "关闭");
+      assert.doesNotMatch(text(), /私有错误信息|临时备注|同一问题|经办人|原始记录|过期响应|状态已更新|正在读取/);
+      assert.equal(document.querySelector('textarea, [aria-label="关联原记录"], [aria-label="复制交接摘要"], [aria-label="人工处置审计时间轴"]'), null);
+    } finally {
+      Object.assign(api, original);
+      await env.cleanup();
+    }
+  });
+}
+
 test("人工标记重复只提交选中的同项目记录，失败保留选择，成功读回详情和历史（#2102）", async () => {
   const env = await setup();
   const original = { finding: api.finding, findingDuplicates: api.findingDuplicates, setFindingDisposition: api.setFindingDisposition };
   const writes: Parameters<typeof api.setFindingDisposition>[1][] = [];
   let reads = 0;
   let loads = 0;
-  const target = { ...finding("target-a"), title: "原始记录", canvas_title: "另一任务" };
   api.findingDuplicates = async id => {
     assert.equal(id, "source");
     if (++loads === 1) throw new Error("加载失败");
@@ -350,32 +449,14 @@ test("人工标记重复只提交选中的同项目记录，失败保留选择�
   };
   api.finding = async id => {
     reads++;
-    const saved = writes.length === 2;
-    return {
-      verification_control: null,
-      finding: { ...finding(id), raw_json: {}, source_job_type: "analyze", source_job_status: "succeeded",
-        disposition: saved ? "duplicate" : "open", duplicate_of: saved ? target.id : null, disposition_note: "同一问题" },
-      verification_jobs: [], verification_rounds: [], source_events: [],
-      trace: {
-        source: { job_id: "job-a", job_type: "analyze", job_status: "succeeded", node_id: null,
-          job_node_id: null, canvas_id: "task-a", at: "2026-01-01T00:00:00.000Z" },
-        evidence: { review: [], test: [] }, rounds: [], intents: [], hubs: [],
-        flow: { nodes: [], edges: [] }, gaps: [], node_ids: [], edge_ids: [],
-      },
-      disposition_history: saved ? [{ disposition: "duplicate", by: "经办人", at: null, note: null, evidence: [] }] : [],
-      derived_from_findings: [{ ...target, canvas_id: null, disposition: "duplicate" }],
-    };
+    return dispositionDetail(id, writes.length === 2);
   };
   api.setFindingDisposition = async (id, body) => {
     writes.push(body);
     if (writes.length === 1) throw new Error("duplicate_of 不存在");
     return { ...finding(id), ...body };
   };
-  const button = (label: string) => {
-    const found = Array.from(document.querySelectorAll("button")).find(item => item.textContent === label);
-    assert.ok(found, label);
-    return found;
-  };
+  const button = dispositionButton;
   const click = (element: HTMLElement) => act(async () => element.click());
   try {
     await act(async () => env.root.render(<MemoryRouter><ConfirmDialogProvider>
@@ -431,7 +512,7 @@ test("manual confirmed_vuln stays available regardless of technical verify statu
       writes.length = 0;
       await act(async () => env.root.render(<FindingDispositionEditor
         finding={{ ...finding("subject"), verify_status: status.value }} busy={false} note=""
-        onNoteChange={() => {}} onChange={async value => { writes.push(value.disposition); return true; }}
+        onReadDenied={assert.fail} onNoteChange={() => {}} onChange={async value => { writes.push(value.disposition); return null; }}
       />));
       const buttons = Array.from(env.container.querySelectorAll("button"));
       const confirm = buttons.find(button => button.textContent?.trim() === "漏洞存在")!;
@@ -445,7 +526,7 @@ test("manual confirmed_vuln stays available regardless of technical verify statu
     for (const status of FINDING_VERIFY_OPTIONS) {
       await act(async () => env.root.render(<FindingDispositionEditor
         finding={{ ...finding("subject"), verify_status: status.value }} busy={true} note=""
-        onNoteChange={() => {}} onChange={async () => true}
+        onReadDenied={assert.fail} onNoteChange={() => {}} onChange={async () => null}
       />));
       assert.ok(Array.from(env.container.querySelectorAll("button")).every(button => button.disabled));
     }

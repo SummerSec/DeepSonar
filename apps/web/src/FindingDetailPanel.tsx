@@ -19,6 +19,7 @@ import { FindingDispositionEditor } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_LABELS } from "./finding-verification";
 import { useFlashMessage } from "./use-flash-message";
 import { isAbortError, startSequentialPolling } from "./polling";
+import { isAccessDeniedError } from "./workbench-report-polling";
 import { FindingCandidates } from "./FindingCandidates";
 import { FindingIdCopy } from "./FindingIdCopy";
 import { FindingHandoffCopy, FindingHandoffFallback, type HandoffFallbackState } from "./FindingHandoffCopy";
@@ -74,11 +75,40 @@ function SidebarField({ label, children }: { label: string; children: ReactNode 
 }
 
 export function FindingDetailPanel({ findingId, onClose }: { findingId: string; onClose: () => void }) {
-  const confirm = useConfirmDialog();
   const auth = useOptionalAuth();
-  const canDispose = !auth || canAccessAnyScope(auth.me, ["findings:write"]);
+  const [denied, setDenied] = useState<{ id: string; saved: boolean } | null>(null);
+  const onReadDenied = useCallback((saved = false) => setDenied({ id: findingId, saved }), [findingId]);
+  const canRead = !auth || canAccessAnyScope(auth.me, ["findings:read"]);
+  // 撤权时卸载整段详情，连同备注、交接摘要和关联选择器一起清除。
+  const drawer = (
+    <MotionDrawerShell aria-label="Finding 详情" maxWidthClass="max-w-[1040px]" onClose={onClose}>
+      {!canRead || denied?.id === findingId ? (
+        <div className="flex items-center justify-between gap-3 p-5">
+          <p role="alert">{denied?.id === findingId && denied.saved ? "处置已保存，当前无权查看此记录" : "当前无权查看此记录"}</p>
+          <button type="button" autoFocus className="secondary-button" onClick={onClose}>关闭</button>
+        </div>
+      ) : <FindingDetailContent findingId={findingId} onClose={onClose} onReadDenied={onReadDenied}
+        canDispose={!auth || canAccessAnyScope(auth.me, ["findings:write"])} />}
+    </MotionDrawerShell>
+  );
+  return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
+}
+
+type ReadReason = "read" | "saved" | "checkAccess";
+
+function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: {
+  findingId: string;
+  onClose: () => void;
+  onReadDenied: (saved?: boolean) => void;
+  canDispose: boolean;
+}) {
+  const confirm = useConfirmDialog();
   const detailSignal = useRef<AbortSignal | null>(null);
-  const [detail, setDetail] = useState<FindingDetail | null>(null);
+  const readSequence = useRef(0);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const [readFailure, setReadFailure] = useState<ReadReason | null>(null);
+  const [loaded, setDetail] = useState<FindingDetail | null>(null);
+  const detail = loaded?.finding.id.toLowerCase() === findingId.toLowerCase() ? loaded : null;
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [verificationAction, setVerificationAction] = useState<"needs_human" | "verify" | "review" | "test" | null>(null);
@@ -101,27 +131,32 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const [handoffFallback, setHandoffFallback] = useState<HandoffFallbackState | null>(null);
   const msg = message ?? (handoffFallback && "无法自动写入剪贴板，请在下方手动选择并复制交接摘要");
 
-  const reload = useCallback(() => {
+  const reload = useCallback(async (reason: ReadReason = "read") => {
     const signal = detailSignal.current;
-    if (!signal || signal.aborted) return Promise.resolve();
+    if (!signal || signal.aborted) return false;
+    const sequence = ++readSequence.current;
     setError(null);
-    return api
-      .finding(findingId, signal)
-      .then((value) => {
-        if (signal.aborted) return;
-        setDetail(value);
-        setNote(value.finding.disposition_note ?? "");
-      })
-      .catch((e) => {
-        if (!isAbortError(e, signal)) setError(String(e));
-      });
-  }, [findingId]);
+    setReadFailure(null);
+    try {
+      const value = await api.finding(findingId, signal);
+      if (signal.aborted || sequence !== readSequence.current) return false;
+      setDetail(value);
+      if (reason !== "checkAccess") setNote(value.finding.disposition_note ?? "");
+      return true;
+    } catch (error) {
+      if (isAbortError(error, signal)) return false;
+      if (isAccessDeniedError(error)) onReadDenied(reason === "saved");
+      else if (sequence === readSequence.current) setReadFailure(reason);
+      return false;
+    }
+  }, [findingId, onReadDenied]);
 
   useEffect(() => {
     const controller = new AbortController();
     detailSignal.current = controller.signal;
     setDetail(null);
     setBusy(false);
+    setNote("");
     setHandoffFallback(null);
     void reload();
     return () => controller.abort();
@@ -165,22 +200,27 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
 
   const setDisposition = async (change: FindingDispositionChange) => {
     const signal = detailSignal.current;
-    if (!canDispose || busy || !signal || signal.aborted) return false;
+    if (!canDispose || busy || !signal || signal.aborted) return "暂时无法保存处置";
     setBusy(true);
     setError(null);
+    clear();
     try {
       const saved = await api.setFindingDisposition(findingId, {
         ...change,
         note: note.trim() || undefined,
       });
-      if (signal.aborted) return false;
+      if (signal.aborted) return null;
       setDetail(current => current && { ...current, finding: { ...current.finding, ...saved } });
-      flash("状态已更新");
-      await reload();
-      return true;
+      if (await reload("saved")) flash("状态已更新");
+      return null;
     } catch (e) {
-      if (!signal.aborted && change.disposition !== "duplicate") setError(e instanceof Error ? e.message : String(e));
-      return false;
+      if (signal.aborted) return null;
+      const denied = isAccessDeniedError(e);
+      // 写权限与读权限独立，核实读取权限时不能覆盖未保存的备注。
+      if (denied) await reload("checkAccess");
+      const message = denied ? "当前无权修改处置" : change.disposition === "duplicate" ? "未能保存重复标记" : "未能保存处置";
+      if (change.disposition !== "duplicate") setError(message);
+      return message;
     } finally {
       if (!signal.aborted) setBusy(false);
     }
@@ -316,8 +356,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
     }
   };
 
-  const drawer = (
-    <MotionDrawerShell aria-label="Finding 详情" maxWidthClass="max-w-[1040px]" onClose={onClose}>
+  return <>
         {/* Issue header */}
         <header className="theme-drawer-header theme-divider shrink-0 border-b px-4 py-3.5 sm:px-6 sm:py-4">
           <div className="flex items-start gap-3">
@@ -325,7 +364,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-500">
                 <span className="text-zinc-600">Finding</span>
                 <FindingIdCopy findingId={findingId} onResult={flash} />
-                {detail && detail.finding.id.toLowerCase() === findingId.toLowerCase() && (
+                {detail && (
                   <FindingHandoffCopy
                     detail={detail}
                     onResult={flash}
@@ -350,8 +389,8 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   </>
                 )}
               </div>
-              <h1 className="mt-2 break-words text-[20px] font-semibold leading-7 tracking-tight text-zinc-50">
-                {f?.title ?? "加载中…"}
+              <h1 ref={titleRef} tabIndex={-1} className="mt-2 break-words text-[20px] font-semibold leading-7 tracking-tight text-zinc-50">
+                {f?.title ?? (readFailure ? "记录详情" : "加载中…")}
               </h1>
               {f && (
                 <p className="mt-1.5 break-words font-mono text-[11px] text-zinc-600">
@@ -374,11 +413,20 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
           <div role="status">
             {msg && <div className="mt-3 break-words font-mono text-[12px] text-acc-400">{msg}</div>}
           </div>
-          {handoffFallback && (
+          {detail && handoffFallback && (
             <FindingHandoffFallback
               fallback={handoffFallback}
               onClose={() => setHandoffFallback(null)}
             />
+          )}
+          {readFailure && (
+            <div role="alert" className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+              {readFailure === "saved" ? "处置已保存，详情刷新失败" : "暂时无法读取详情"}
+              <button type="button" className="underline" onClick={() => {
+                titleRef.current?.focus({ preventScroll: true });
+                void reload(readFailure);
+              }}>重新读取</button>
+            </div>
           )}
           {error && (
             <div className="mt-3 break-words rounded-xl bg-red-950/30 px-4 py-2.5 text-sm text-red-300 ring-1 ring-red-400/20">
@@ -387,7 +435,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
           )}
         </header>
 
-        {!error && !f && (
+        {!error && !readFailure && !f && (
           <div className="p-8 font-mono text-sm text-zinc-600">正在读取 Finding…</div>
         )}
 
@@ -723,7 +771,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
               <aside className="min-w-0 px-5 py-5 sm:px-6 lg:px-4">
                 <SidebarField label="状态">
                   {canDispose && <FindingDispositionEditor key={f.id} finding={f}
-                    busy={busy} note={note} onNoteChange={setNote} onChange={setDisposition} />}
+                    busy={busy} note={note} onNoteChange={setNote} onChange={setDisposition} onReadDenied={onReadDenied} />}
                   {/* #1264：只有 confirmed_vuln 才是「人工确认」，其余处置只是最近一次人工处置；
                       技术验证照旧由 Verify 记录，两者不互相改写。 */}
                   {f.disposition_by && (
@@ -961,7 +1009,5 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
             </div>
           </div>
         )}
-    </MotionDrawerShell>
-  );
-  return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
+  </>;
 }
