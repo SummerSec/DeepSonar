@@ -12,10 +12,22 @@ if [ -f "$addon" ] && {
 }; then
   set -- "$@" --set "stream_large_bodies=${DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES:-16m}" -s "$addon"
   if [ -n "${DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE:-}" ]; then
-    set -- "$@" --mode "${DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE}"
+    case "${DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE}" in
+      dns|dns@*)
+        if printf '%s' "${DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE}" | grep -Eq '^dns(@[][A-Za-z0-9.:-]+)?$'; then
+          set -- "$@" --mode "${DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE}"
+        else
+          printf '%s\n' "[deepsonar-egress-entrypoint] ignoring invalid DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE" >&2
+        fi
+        ;;
+      *)
+        printf '%s\n' "[deepsonar-egress-entrypoint] ignoring invalid DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE" >&2
+        ;;
+    esac
   fi
   if [ -n "${DEEPSONAR_TRAFFIC_AUDIT_EGRESS_TRACE_LOG:-}" ]; then
-    mkdir -p "$(dirname "${DEEPSONAR_TRAFFIC_AUDIT_EGRESS_TRACE_LOG}")"
+    mkdir -p "$(dirname "${DEEPSONAR_TRAFFIC_AUDIT_EGRESS_TRACE_LOG}")" 2>/dev/null || \
+      printf '%s\n' "[deepsonar-egress-entrypoint] warning: cannot create egress-trace log directory" >&2
   fi
 fi
 exec /usr/local/bin/mitmdump-real "$@"

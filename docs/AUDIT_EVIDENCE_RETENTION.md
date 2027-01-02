@@ -1,7 +1,7 @@
 # 审计范围、证据可见性与留存
 
 > 状态：**as-built**（#1484 / #1546 / #1567）。记录平台审计、通用证据可见性，以及网络流量审计的采集、存储、权限、保留与删除契约。
-> 同步日期：2026-12-22
+> 同步日期：2027-01-02
 > 权威来源：`database/schema.sql`、`apps/scheduler/src/openapi.ts`、[运行时视图](architecture/06-runtime-view.md)、[人工续做](HUMAN_CONTINUATION.md)、[共享资产与冷存储](SHARED_ASSET_BLOB_STORE.md)。
 
 ## 1. 审计：写什么、写到哪
