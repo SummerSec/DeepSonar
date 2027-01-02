@@ -9,7 +9,9 @@
  * 判定只看 PTY 进程是否正常退出（或前置只读检查命中明确不可达错误）；轮次/连续通过次数、
  * 停派状态与未知状态都在库里（见 registry），迟到的旧结果不能改写新一轮的隔离状态。
  */
-import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, createSdkOpenSandboxClient } from "@deepsonar/runtime-sandbox";
+import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, createSdkOpenSandboxClient, openSandboxSecurityViolation } from "@deepsonar/runtime-sandbox";
+import { workerSecurityBackend } from "./placement.js";
+import type { WorkerNodeRecord } from "./model.js";
 import { config } from "../../config.js";
 import { isJsonRecord } from "../../json-record.js";
 import { inc } from "../../metrics.js";
@@ -139,7 +141,7 @@ export async function probeWorkerHealth(
   timeoutMs = WORKER_HEALTH_TIMEOUT_MS,
   deps: {
     createClient?: typeof createSdkOpenSandboxClient;
-    findWorker?: (workerId: string) => Promise<{ id: string; endpoint: string; protocol: "http" | "https" } | undefined>;
+    findWorker?: (workerId: string) => Promise<Pick<WorkerNodeRecord, "id" | "endpoint" | "protocol" | "kind"> | undefined>;
     apiKey?: (workerId: string) => string | undefined;
     probeImage?: string;
     beforeCreate?: () => Promise<boolean>;
@@ -154,7 +156,10 @@ export async function probeWorkerHealth(
   if (!image) {
     return { healthy: false, verifiable: false, reason: "DEEPSONAR_OPENSANDBOX_PTY_PROBE_IMAGE 为空，无法验证 PTY 通路" };
   }
+  const securityBackend = workerSecurityBackend(node);
+  if (!securityBackend) return { healthy: false, verifiable: false, reason: "无法读取远端宿主安全配置" };
   const client = (deps.createClient ?? createSdkOpenSandboxClient)({
+    securityBackend,
     domain: node.endpoint,
     apiKey,
     protocol: node.protocol,
@@ -261,6 +266,8 @@ export async function probeWorkerHealth(
         reason: `宿主上出现 ${overlappingProbes} 个探针沙箱：有更早的请求迟到了，本轮不据此判定`,
       };
     } else {
+      const reason = await openSandboxSecurityViolation(session, securityBackend, AbortSignal.timeout(timeoutMs));
+      if (reason) throw new Error(`OPENSANDBOX_SECURITY_REJECTED: ${securityBackend} ${reason}`);
       const handle = await withTimeout(session.runAsync("true", { pty: true }), timeoutMs, "WORKER_HEALTH_PTY");
       await withTimeout(drainPty(handle), timeoutMs, "WORKER_HEALTH_PTY");
       const termination = handle.getTerminationDiagnostic?.()?.termination;

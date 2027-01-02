@@ -142,20 +142,21 @@ test("round-robin skips stale, full, and keyless workers then prefers oldest dis
   const now = 50_000;
   const staleAfterMs = 45_000;
   const picked = pickRoundRobinWorker([
-    worker({ id: "full", activeSandboxes: 2, lastDispatchAt: 1 }),
+    worker({ id: "full", kind: "local", activeSandboxes: 2, lastDispatchAt: 1 }),
     worker({ id: "stale", lastHeartbeatAt: 1_000 }),
-    worker({ id: "nokey", hasApiKey: false, lastDispatchAt: 1 }),
-    worker({ id: "a", lastHeartbeatAt: now, lastDispatchAt: 20 }),
-    worker({ id: "b", lastHeartbeatAt: now, lastDispatchAt: 10 }),
+    worker({ id: "nokey", kind: "local", hasApiKey: false, lastDispatchAt: 1 }),
+    worker({ id: "a", kind: "local", lastHeartbeatAt: now, lastDispatchAt: 20 }),
+    worker({ id: "b", kind: "local", lastHeartbeatAt: now, lastDispatchAt: 10 }),
   ], now, staleAfterMs, "isolated");
   assert.equal(picked?.id, "b");
 });
 
-test("本地卷和没有获准网关的网络任务只使用本机", () => {
+test("#2069 远端无可信权限回执，断网与网关任务均不计远端容量", () => {
   const now = 10_000;
   const remote = worker({ id: "remote-a", lastHeartbeatAt: now });
   const local = worker({ id: "local", kind: "local", lastDispatchAt: 9_000 });
-  assert.equal(pickRoundRobinWorker([remote, local], now, 45_000, "isolated")?.id, "remote-a");
+  assert.equal(pickRoundRobinWorker([remote, local], now, 45_000, "isolated")?.id, "local");
+  assert.equal(pickRoundRobinWorker([remote], now, 45_000, "isolated"), null);
   assert.equal(pickRoundRobinWorker([remote, local], now, 45_000, "local")?.id, "local");
   assert.equal(pickRoundRobinWorker([remote], now, 45_000, "local"), null);
   assert.equal(pickRoundRobinWorker([remote], now, 45_000, "gateway"), null);

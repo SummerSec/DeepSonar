@@ -81,14 +81,26 @@ test("只允许标准策略使用远端网关；卷、宿主审计和自定义�
   assert.equal(createPlacement(input), "local");
 });
 
-test("worker plane round-robins remote nodes and pins sandbox traffic to server-proxy", async () => {
-  const nodes = [worker("w1", { lastDispatchAt: 20 }), worker("w2", { lastDispatchAt: 10 })];
+test("#2069 远端缺宿主回执时释放预留，不越过出站创建围栏", async () => {
+  const calls: string[] = [];
+  const client = createWorkerPlaneOpenSandboxClient({
+    claimWorker: async () => ({ ...worker("w1"), reservationId: "reserve-w1" }),
+    createClient() { calls.push("client"); throw new Error("不得出站"); },
+    apiKeyOf: () => "unit-key",
+    releaseLease: async id => { calls.push(id); },
+  });
+  await assert.rejects(client.create({ ...emptyCreate(), onBeforeOutboundCreate: () => calls.push("fence") }), WorkerPlaneNoCapacityError);
+  assert.deepEqual(calls, ["reserve-w1"]);
+});
+
+test("worker plane round-robins eligible nodes and pins sandbox traffic to server-proxy", async () => {
+  const nodes = [worker("w1", { kind: "local", lastDispatchAt: 20 }), worker("w2", { kind: "local", lastDispatchAt: 10 })];
   const seen: string[] = [];
   const leases = new Map<string, string>();
   const client: OpenSandboxClient = createWorkerPlaneOpenSandboxClient({
     createClient(connection) {
       assert.equal(connection.useServerProxy, true);
-      assert.equal(connection.securityBackend, undefined);
+      assert.equal(connection.securityBackend, "docker");
       seen.push(connection.domain);
       return {
         create: async () => fakeSession(`sb-${connection.domain}`),
@@ -170,10 +182,10 @@ test("create failure releases the claim reservation and does not fall back to a 
         list: async () => [],
       };
     },
-    listWorkers: async () => [worker("w1")],
+    listWorkers: async () => [worker("w1", { kind: "local" })],
     claimWorker: async () => {
       claims += 1;
-      return { ...worker("w1"), reservationId: "reserve-w1" };
+      return { ...worker("w1", { kind: "local" }), reservationId: "reserve-w1" };
     },
     finalizeLease: async () => { throw new Error("must not finalize"); },
     recordLease: async () => { throw new Error("must not record"); },
@@ -333,7 +345,7 @@ test("OpenSandboxRunner provision then destroy returns worker-plane lease count 
 test("#1309 worker-plane verifyAbsent queries ONLY the exact attempted worker and fails closed when unavailable", async () => {
   const jobId = "11111111-1111-4111-8111-111111111111";
   const attemptId = "22222222-2222-4222-8222-222222222222";
-  const w1 = worker("w1");
+  const w1 = worker("w1", { kind: "local" });
   const w2 = worker("w2");
   let w1HasLeftover = false;
   let w1Key: string | undefined = "w1-key";
@@ -434,7 +446,7 @@ test("warm-pool 租约保护覆盖补池在途 attempt_id 与移交在途 sandbo
 test("#1838 worker-plane verifyAbsent preserves create-host mapping for late orphan adoption and recordAdoptedLease enables destroy", async () => {
   const jobId = "11111111-1111-4111-8111-111111111111";
   const attemptId = "22222222-2222-4222-8222-222222222222";
-  const w1 = worker("w1");
+  const w1 = worker("w1", { kind: "local" });
   const w2 = worker("w2");
   const leases = new Map<string, string>();
   const w1Sandboxes: Array<{ resourceId: string; jobId: string; attemptId: string; state: string }> = [];

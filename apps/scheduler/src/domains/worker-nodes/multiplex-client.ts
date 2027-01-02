@@ -1,9 +1,10 @@
 import {
+  WARM_POOL_JOB_META,
   WorkerPlaneNoCapacityError,
   type OpenSandboxClient,
   type OpenSandboxConnection,
 } from "@deepsonar/runtime-sandbox";
-import { createPlacement, remoteGatewayIp, workerRank } from "./placement.js";
+import { createPlacement, remoteGatewayIp, workerRank, workerSecurityBackend } from "./placement.js";
 import { sql } from "../../db.js";
 import { pickRoundRobinWorker, workerIsDispatchable, type DispatchableWorker } from "./model.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
@@ -51,7 +52,7 @@ function connectionOf(
   if (!apiKey) return null;
   return {
     domain: node.endpoint,
-    securityBackend: node.kind === "local" ? "docker" : undefined,
+    securityBackend: workerSecurityBackend(node),
     apiKey,
     protocol: node.protocol,
     useServerProxy: true,
@@ -61,7 +62,7 @@ function connectionOf(
 export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): OpenSandboxClient {
   const clients = new Map<string, { connection: OpenSandboxConnection; client: OpenSandboxClient }>();
   // #1309：记录单次 create 尝试命中的精确 worker，供 verifyAbsent 直接查询该 worker（绝不跨节点漏查）。
-  const attemptedCreateWorkers = new Map<string, string>();
+  const attemptedCreateWorkers = new Map<string, { workerId: string; sandboxId?: string }>();
   const listWorkers = options.listWorkers ?? listWorkerNodes;
   const claimWorker = options.claimWorker ?? claimWorkerForDispatch;
   const finalizeLease = options.finalizeLease ?? finalizeSandboxLease;
@@ -90,12 +91,18 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       const attemptId = input.metadata["deepsonar.attempt"];
       const claimed = await claimWorker({ placement, now: options.now?.(), jobId, attemptId });
       if (!claimed) throw new WorkerPlaneNoCapacityError();
-      if (jobId && attemptId) {
+      if (!workerSecurityBackend(claimed)) {
+        await releaseLease(claimed.reservationId);
+        throw new WorkerPlaneNoCapacityError();
+      }
+      const key = jobId && attemptId && jobId !== WARM_POOL_JOB_META ? `${jobId}:${attemptId}` : undefined;
+      const owner: { workerId: string; sandboxId?: string } = { workerId: claimed.id };
+      if (key) {
         if (attemptedCreateWorkers.size >= 1024) {
           const oldest = attemptedCreateWorkers.keys().next().value;
           if (oldest !== undefined) attemptedCreateWorkers.delete(oldest);
         }
-        attemptedCreateWorkers.set(`${jobId}:${attemptId}`, claimed.id);
+        attemptedCreateWorkers.set(key, owner);
       }
       let reserved: string | undefined = claimed.reservationId;
       try {
@@ -114,7 +121,11 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
             jobId,
             attemptId,
           });
-          if (jobId && attemptId) attemptedCreateWorkers.delete(`${jobId}:${attemptId}`);
+          // 写入租约不等于交付。准入拒绝且清理未确认时仍需原宿主和精确句柄对账。
+          owner.sandboxId = session.id;
+          if (key) session.onDelivered = () => {
+            if (attemptedCreateWorkers.get(key) === owner) attemptedCreateWorkers.delete(key);
+          };
           reserved = undefined;
         } catch (error) {
           await session.kill().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_kill", err, { workerId: claimed.id }));
@@ -200,22 +211,24 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
      * 缺 API key）一律返回 null，调用方不得据此在任何其它宿主上采纳匹配。
      */
     async listOnCreateHost(filter) {
-      const workerId = attemptedCreateWorkers.get(`${filter.jobId}:${filter.attemptId}`);
-      if (!workerId) return null;
-      const node = (await listWorkers()).find((item) => item.id === workerId);
+      const owner = attemptedCreateWorkers.get(`${filter.jobId}:${filter.attemptId}`);
+      if (!owner) return null;
+      const node = (await listWorkers()).find((item) => item.id === owner.workerId);
       if (!node) return null;
       const client = clientFor(node);
       if (!client) return null;
-      return client.list(filter);
+      const items = await client.list(filter);
+      if (owner.sandboxId !== undefined && items.length === 1 && items[0]?.resourceId !== owner.sandboxId) return null;
+      return items;
     },
     /**
      * #1838：为经原创建宿主单宿主核验采纳的沙箱补齐 worker_sandbox_leases 租约，
      * 使受管清理可通过权威租约定向销毁。原创建宿主未知或已下线时一律 fail closed 返回 false。
      */
     async recordAdoptedLease(input) {
-      const workerId = attemptedCreateWorkers.get(`${input.jobId}:${input.attemptId}`);
-      if (!workerId) return false;
-      const node = (await listWorkers()).find((item) => item.id === workerId);
+      const owner = attemptedCreateWorkers.get(`${input.jobId}:${input.attemptId}`);
+      if (!owner || (owner.sandboxId !== undefined && input.sandboxId !== owner.sandboxId)) return false;
+      const node = (await listWorkers()).find((item) => item.id === owner.workerId);
       if (!node) return false;
       const existingWorkerId = await lookupLease(input.sandboxId);
       if (existingWorkerId) return existingWorkerId === node.id;
@@ -229,8 +242,8 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
     },
     async verifyAbsent(filter) {
       const key = `${filter.jobId}:${filter.attemptId}`;
-      const workerId = attemptedCreateWorkers.get(key);
-      // #1838：保留 attemptedCreateWorkers（由 1024 上限与成功 finalizeLease 回收），
+      const workerId = attemptedCreateWorkers.get(key)?.workerId;
+      // #1838：保留 attemptedCreateWorkers（由 1024 上限与成功交付回收），
       // 避免 create 超时后服务端晚到启动孤儿容器时丢失原创建宿主证明。
       if (!workerId) return false;
       const node = (await listWorkers()).find((item) => item.id === workerId);

@@ -10,6 +10,7 @@ import {
   OPENSANDBOX_ATTEMPT_META,
   OPENSANDBOX_JOB_META,
   createSdkOpenSandboxClient,
+  openSandboxSecurityViolation,
   readOpenSandboxPin,
   type OpenSandboxClient,
   type OpenSandboxConnection,
@@ -53,7 +54,9 @@ export async function defaultOpenSandboxUploadProbe(
     execdImage: config.runtime.openSandbox.execdImage || undefined,
     egressImage: config.runtime.openSandbox.egressImage || undefined,
   });
+  const securityBackend = config.runtime.openSandbox.kubernetes ? "kubernetes" : "docker";
   const client = createClient({
+    securityBackend,
     domain: config.runtime.openSandbox.domain,
     apiKey: config.runtime.openSandbox.apiKey,
     protocol: config.runtime.openSandbox.protocol,
@@ -106,7 +109,9 @@ export async function defaultOpenSandboxUploadProbe(
       // 清理归拿到句柄的回调负责，迟到的会话不再写入。写入卡住时也要立即清理。
       try {
         if (!controller.signal.aborted) {
-          await Promise.race([session.writeFile("/tmp/deepsonar-upload-probe.bin", PROBE_PAYLOAD), timeout]);
+          const reason = await openSandboxSecurityViolation(session, securityBackend, controller.signal);
+          if (reason) throw new Error(`OPENSANDBOX_SECURITY_REJECTED: ${securityBackend} ${reason}`);
+          if (!controller.signal.aborted) await Promise.race([session.writeFile("/tmp/deepsonar-upload-probe.bin", PROBE_PAYLOAD), timeout]);
         }
       } finally {
         await cleanup(session);

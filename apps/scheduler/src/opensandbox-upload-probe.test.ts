@@ -7,12 +7,14 @@ import {
   type OpenSandboxCreateInput, type OpenSandboxSession,
 } from "@deepsonar/runtime-sandbox";
 import { config } from "./config.js";
+import { inspectDockerSecurity } from "./opensandbox-security.fixture.js";
 import { defaultOpenSandboxUploadProbe, retryUploadProbeCleanup } from "./opensandbox-upload-probe.js";
 import { cleanupManagedResourcesOnce } from "./resource-cleanup.js";
 
 function probeSession(calls: string[]): OpenSandboxSession {
   return {
     id: randomUUID(),
+    inspectSecurity: inspectDockerSecurity,
     async writeFile(_path, data) { calls.push(`write:${data.length}`); },
     async kill() { calls.push("kill"); },
     async close() { calls.push("close"); },
@@ -22,6 +24,14 @@ function probeSession(calls: string[]): OpenSandboxSession {
     async getState() { assert.fail(); },
   };
 }
+
+test("#2069 上传探针未获权限回执时不写文件并回收本次句柄", async () => {
+  const calls: string[] = [];
+  const session = probeSession(calls);
+  delete session.inspectSecurity;
+  await assert.rejects(defaultOpenSandboxUploadProbe(() => ({ create: async () => session })), /OPENSANDBOX_SECURITY_REJECTED/);
+  assert.deepEqual(calls, ["kill", "close"]);
+});
 
 const original = { ...config.runtime };
 test.before(() => {

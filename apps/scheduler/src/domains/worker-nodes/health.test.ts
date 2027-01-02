@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { inspectDockerSecurity } from "../../opensandbox-security.fixture.js";
 import {
   probeWorkerHealth,
   WORKER_HEALTH_PROBE_LEASE_MS,
@@ -11,7 +12,7 @@ import {
 } from "./health.js";
 
 // 依赖注入：不碰真实 docker/execd，只验证「用什么样本、按什么判定」。
-const worker = { id: "worker-a", endpoint: "10.0.0.7", protocol: "http" as const };
+const worker = { id: "worker-a", kind: "local" as const, endpoint: "10.0.0.7", protocol: "http" as const };
 const baseDeps = { findWorker: async () => worker, apiKey: () => "test-key", probeImage: "docker.io/library/busybox@sha256:test" };
 
 function ptyHandle(termination: string) {
@@ -33,6 +34,7 @@ function fakeClient(overrides: {
     create: overrides.create ?? (async (input: unknown) => {
       created.push(input);
       return {
+        id: "probe", inspectSecurity: inspectDockerSecurity,
         runAsync: async () => ptyHandle("process_exit"),
         kill: async () => { destroyed.push("killed"); },
         close: async () => undefined,
@@ -41,6 +43,22 @@ function fakeClient(overrides: {
   };
   return { client: client as never, created, destroyed };
 }
+
+test("#2069 PTY 探针缺证时回收本次句柄，不执行命令或恢复节点", async () => {
+  const actions: string[] = [];
+  const fake = fakeClient({ create: async () => ({
+    id: "probe", runAsync: async () => { actions.push("run"); return ptyHandle("process_exit"); },
+    kill: async () => { actions.push("kill"); }, close: async () => { actions.push("close"); },
+  }) });
+  const result = await probeWorkerHealth(worker.id, 1_000, { ...baseDeps, createClient: () => fake.client });
+  assert.equal(result.healthy, false);
+  assert.deepEqual(actions, ["kill", "close"]);
+  const remote = await probeWorkerHealth(worker.id, 1_000, {
+    ...baseDeps, findWorker: async () => ({ ...worker, kind: "remote" }), createClient: () => fake.client,
+  });
+  assert.equal(remote.verifiable, false);
+  assert.deepEqual(actions, ["kill", "close"]);
+});
 
 test("#1339 探针自己起一次性沙箱，跑 PTY 往返后销毁，不碰业务沙箱与列表", async () => {
   const fake = fakeClient({});
@@ -65,6 +83,7 @@ test("#1339 宿主空闲（没有业务沙箱）时也能独立验证并恢复",
 test("#1339 只有 PTY 进程正常退出才算恢复", async () => {
   const fake = fakeClient({
     create: async () => ({
+      id: "probe", inspectSecurity: inspectDockerSecurity,
       runAsync: async () => ptyHandle("transport_error"),
       kill: async () => undefined,
       close: async () => undefined,
@@ -85,6 +104,7 @@ test("#1339 创建失败与超时都判失败，并且照样回收", async () =>
 
   const hanging = fakeClient({
     create: async () => ({
+      id: "probe", inspectSecurity: inspectDockerSecurity,
       runAsync: async () => ({
         getTerminationDiagnostic: () => undefined,
         [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => undefined) }),
@@ -294,6 +314,7 @@ test("#1339 探针沙箱清理失败时保留租约，不让别的调度器接�
   const client = {
     list: async () => [] as unknown[],
     create: async () => ({
+      id: "probe", inspectSecurity: inspectDockerSecurity,
       runAsync: async () => ptyHandle("process_exit"),
       kill: async () => { throw new Error("destroy failed"); },
       close: async () => undefined,
@@ -422,6 +443,7 @@ test("#1339 beforeCreate 仅在 list() 之后、create() 之前调用，轮次�
     create: async () => {
       order.push("create");
       return {
+        id: "probe", inspectSecurity: inspectDockerSecurity,
         runAsync: async () => ptyHandle("process_exit"),
         kill: async () => undefined,
         close: async () => undefined,
@@ -527,6 +549,7 @@ test("#1339 探针沙箱清理 kill/close 超时同样置为 cleanup failed (out
   const client = {
     list: async () => [] as unknown[],
     create: async () => ({
+      id: "probe", inspectSecurity: inspectDockerSecurity,
       runAsync: async () => ptyHandle("process_exit"),
       kill: async () => new Promise<void>(() => undefined),
       close: async () => undefined,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test, { after } from "node:test";
 import Fastify from "fastify";
+import { inspectDockerSecurity } from "../../opensandbox-security.fixture.js";
 
 process.env.DEEPSONAR_VERSION = "0.5.6";
 const identity = { protocolVersion: 1, platformVersion: "0.5.6", deploymentGeneration: "" };
@@ -10,6 +11,14 @@ const wireIdentity = { protocol_version: 1, platform_version: "0.5.6", deploymen
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 if (testDatabaseUrl && !process.env.DEEPSONAR_WORKER_BOOTSTRAP_TOKEN) {
   process.env.DEEPSONAR_WORKER_BOOTSTRAP_TOKEN = `it-${randomUUID()}`;
+}
+
+async function seedDispatchWorker(nodeId: string, maxSandboxes: number) {
+  const { applyLocalWorkerSeed } = await import("./registry.js");
+  const { localWorkerFromEnv } = await import("./model.js");
+  await applyLocalWorkerSeed(localWorkerFromEnv({
+    nodeId, endpoint: "127.0.0.1:18081", protocol: "http", apiKey: randomUUID(), maxSandboxes,
+  }));
 }
 
 if (!testDatabaseUrl) {
@@ -46,20 +55,22 @@ if (!testDatabaseUrl) {
         clearWorkerApiKeysForTests();
         resetWorkerPtyCircuitForTests();
       const first = await registerRemoteWorker({ ...identity,
-        nodeId: ids[0]!,
+        nodeId: `${prefix}-remote-b`,
         endpoint: "10.0.0.11:18081",
         apiKey: "worker-b-key",
         capacity: { maxSandboxes: 1, memoryMib: 1024, cpu: 1 },
       });
-      const second = await registerRemoteWorker({ ...identity,
-        nodeId: ids[1]!,
+      await registerRemoteWorker({ ...identity,
+        nodeId: `${prefix}-remote-a`,
         endpoint: "10.0.0.12:18081",
         apiKey: "worker-a-key",
         capacity: { maxSandboxes: 1, memoryMib: 1024, cpu: 1 },
       });
       assert.match(first.nodeToken, /^deepsonar_wnode_/);
       const beat = await heartbeatWorker({ ...identity, token: first.nodeToken, apiKey: "worker-b-key" });
-      assert.equal(beat?.id, ids[0]);
+      assert.equal(beat?.id, `${prefix}-remote-b`);
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null, "在线远端也不能替代宿主回执");
+      for (const id of ids) await seedDispatchWorker(id, 1);
 
       const picked1 = await claimWorkerForDispatch({ placement: "isolated" });
       const picked2 = await claimWorkerForDispatch({ placement: "isolated" });
@@ -162,7 +173,6 @@ if (!testDatabaseUrl) {
     const {
       claimWorkerForDispatch,
       clearWorkerApiKeysForTests,
-      registerRemoteWorker,
     } = await import("./registry.js");
     await migrate();
 
@@ -170,12 +180,7 @@ if (!testDatabaseUrl) {
     const nodeId = `${prefix}-cap`;
     try {
       clearWorkerApiKeysForTests();
-      await registerRemoteWorker({ ...identity,
-        nodeId,
-        endpoint: "10.0.0.21:18081",
-        apiKey: "worker-cap-key",
-        capacity: { maxSandboxes: 3, memoryMib: 1024, cpu: 1 },
-      });
+      await seedDispatchWorker(nodeId, 3);
 
       const results = await Promise.all(Array.from({ length: 10 }, () => claimWorkerForDispatch({ placement: "isolated" })));
       const won = results.filter((row) => row != null);
@@ -420,7 +425,7 @@ if (!testDatabaseUrl) {
     process.env.DEEPSONAR_VERSION = "0.5.6";
     const { migrate, sql } = await import("../../db.js");
     const { registerRemoteWorker, heartbeatWorker, claimWorkerForDispatch, forgetWorkerNode,
-      finalizeSandboxLease, clearWorkerApiKeysForTests } = await import("./registry.js");
+      recordSandboxLease, workerPlaneCandidates, finalizeSandboxLease, clearWorkerApiKeysForTests } = await import("./registry.js");
     const { hashWorkerToken } = await import("./model.js");
     await migrate();
     const nodeId = `fence-${randomUUID().slice(0, 8)}`;
@@ -433,18 +438,23 @@ if (!testDatabaseUrl) {
       clearWorkerApiKeysForTests();
       await assert.rejects(() => registerRemoteWorker({ ...registration, protocolVersion: undefined }), /not admitted/);
       const original = await registerRemoteWorker(registration);
-      const lease = await claimWorkerForDispatch({ placement: "isolated" });
-      assert.ok(lease);
+      const candidates = async () => (await workerPlaneCandidates(sql, "admission")).map(node => node.id);
+      assert.deepEqual(await candidates(), [nodeId]);
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
+      // 维护过程中仍须允许原宿主结算已发出的历史创建。
+      const reservationId = `reserve:${randomUUID()}`;
+      await recordSandboxLease({ sandboxId: reservationId, workerId: nodeId });
       await sql`UPDATE worker_nodes SET last_heartbeat_at = now() - interval '1 minute' WHERE id = ${nodeId}`;
       await sql`UPDATE platform_upgrade_state SET generation = ${generation}, phase = 'preparing',
         target_version = '0.5.7', runtime_role = 'scheduler', worker_generation_token_hash = ${hashWorkerToken(generationToken)} WHERE id = 'global'`;
       const stale = await heartbeatWorker({ token: original.nodeToken });
       assert.equal(stale?.status, "unavailable");
       assert.ok(stale!.lastHeartbeatAt > Date.now() - 10_000, "fenced authenticated heartbeat retains liveness");
+      assert.deepEqual(await candidates(), []);
       assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
       await assert.rejects(() => registerRemoteWorker({ ...registration, ...next, generationToken }), /paused/);
       // A late provisioning result settles its existing lease during maintenance.
-      await finalizeSandboxLease({ reservationId: lease.reservationId, sandboxId: `${nodeId}-late`, workerId: nodeId });
+      await finalizeSandboxLease({ reservationId, sandboxId: `${nodeId}-late`, workerId: nodeId });
       await assert.rejects(() => forgetWorkerNode(nodeId), /still owns sandbox leases/);
       process.env.DEEPSONAR_VERSION = "0.5.7";
       await sql`UPDATE platform_upgrade_state SET phase = 'active' WHERE id = 'global'`;
@@ -458,6 +468,7 @@ if (!testDatabaseUrl) {
         existingNodeToken: original.nodeToken, endpoint: "10.0.0.45:18081" }), /cannot change worker endpoint/);
       // Even a stale status=online cannot bypass the transactional generation filter.
       await sql`UPDATE worker_nodes SET status = 'online' WHERE id = ${nodeId}`;
+      assert.deepEqual(await candidates(), []);
       assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
       const enrolled = await registerRemoteWorker({ ...registration, ...next, generationToken, existingNodeToken: original.nodeToken });
       assert.equal(enrolled.nodeToken, original.nodeToken);
@@ -465,11 +476,13 @@ if (!testDatabaseUrl) {
       assert.equal(enrolled.node.status, "online");
       assert.equal(enrolled.node.activeSandboxes, 1);
       assert.equal((await heartbeatWorker({ ...next, generationToken, token: original.nodeToken }))?.status, "online");
-      assert.equal((await claimWorkerForDispatch({ placement: "isolated" }))?.id, nodeId);
+      assert.deepEqual(await candidates(), [nodeId]);
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null, "代次恢复不能代替权限回执");
       const leases = await sql`SELECT sandbox_id FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
       assert.ok(leases.some(row => row.sandbox_id === `${nodeId}-late`));
       // Public release/generation values do not authorize a retired agent.
       assert.equal((await heartbeatWorker({ ...next, token: original.nodeToken }))?.status, "unavailable");
+      assert.deepEqual(await candidates(), []);
       assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
       await registerRemoteWorker({ ...registration, ...next, generationToken, existingNodeToken: original.nodeToken });
       assert.equal((await heartbeatWorker({ ...next, generationToken: "wrong", token: original.nodeToken }))?.status, "unavailable");
@@ -477,6 +490,7 @@ if (!testDatabaseUrl) {
       // A subsequent old heartbeat fences again, and a good heartbeat cannot clear it.
       assert.equal((await heartbeatWorker({ ...identity, token: original.nodeToken }))?.status, "unavailable");
       assert.equal((await heartbeatWorker({ ...next, generationToken, token: original.nodeToken }))?.status, "unavailable");
+      assert.deepEqual(await candidates(), []);
       assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
       await registerRemoteWorker({ ...registration, ...next, generationToken, existingNodeToken: original.nodeToken });
       let pendingClaim: ReturnType<typeof claimWorkerForDispatch> | undefined;
@@ -508,7 +522,6 @@ if (!testDatabaseUrl) {
       clearWorkerApiKeysForTests,
       listDispatchPausedWorkerIds,
       claimWorkerHealthProbe,
-      registerRemoteWorker,
     } = await import("./registry.js");
     await migrate();
     const nodeId = `wn-pause-${randomUUID().slice(0, 8)}`;
@@ -516,10 +529,7 @@ if (!testDatabaseUrl) {
     const otherDb = (await import("postgres")).default(testDatabaseUrl, { max: 1 });
     try {
       clearWorkerApiKeysForTests();
-      await registerRemoteWorker({ ...identity,
-        nodeId, endpoint: "10.0.0.31:18081", apiKey: "pause-key",
-        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
-      });
+      await seedDispatchWorker(nodeId, 2);
       assert.equal((await claimWorkerForDispatch({ placement: "isolated" }))?.id, nodeId, "未停派时可以领单");
 
       // 未停派的宿主验证通过：只算「验证过了」，并立即释放探针租约，
@@ -680,7 +690,6 @@ if (!testDatabaseUrl) {
       clearWorkerApiKeysForTests,
       listDispatchPausedWorkerIds,
       readWorkerProbeState,
-      registerRemoteWorker,
     } = await import("./registry.js");
     const { resetWorkerPtyCircuitForTests, workerPtyCircuit } = await import("./pty-circuit.js");
     const {
@@ -698,20 +707,8 @@ if (!testDatabaseUrl) {
       clearWorkerApiKeysForTests();
       resetWorkerPtyCircuitForTests();
       resetWorkerHealthProbeStateForTests();
-      await registerRemoteWorker({
-        ...identity,
-        nodeId: workerA,
-        endpoint: "10.0.0.41:18081",
-        apiKey: "dual-key-a",
-        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
-      });
-      await registerRemoteWorker({
-        ...identity,
-        nodeId: workerB,
-        endpoint: "10.0.0.42:18081",
-        apiKey: "dual-key-b",
-        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
-      });
+      await seedDispatchWorker(workerA, 2);
+      await seedDispatchWorker(workerB, 2);
 
       const ptyFail = {
         diagnostic: {
@@ -743,6 +740,7 @@ if (!testDatabaseUrl) {
           const id = `probe-${createCalls}`;
           liveProbesA.push({ resourceId: id });
           return {
+            id, inspectSecurity: inspectDockerSecurity,
             runAsync: async () => ({
               getTerminationDiagnostic: () => ({ termination: "process_exit" }),
               async *[Symbol.asyncIterator]() { yield { type: "stdout", chunk: "ok" }; },
@@ -825,7 +823,6 @@ if (!testDatabaseUrl) {
     const {
       clearWorkerApiKeysForTests,
       recordSandboxLease,
-      registerRemoteWorker,
       registerWarmPoolLeaseProtectionProvider,
       releaseSandboxLease,
     } = await import("./registry.js");
@@ -850,18 +847,8 @@ if (!testDatabaseUrl) {
       });
       unlisten = () => listener.unlisten();
 
-      await registerRemoteWorker({ ...identity,
-        nodeId: nodeA,
-        endpoint: "10.0.0.31:18081",
-        apiKey: "cap-a-key",
-        capacity: { maxSandboxes: 3, memoryMib: 2048, cpu: 2 },
-      });
-      await registerRemoteWorker({ ...identity,
-        nodeId: nodePaused,
-        endpoint: "10.0.0.32:18081",
-        apiKey: "cap-paused-key",
-        capacity: { maxSandboxes: 5, memoryMib: 2048, cpu: 2 },
-      });
+      await seedDispatchWorker(nodeA, 3);
+      await seedDispatchWorker(nodePaused, 5);
       await sql`UPDATE worker_nodes SET dispatch_paused_at = now() WHERE id = ${nodePaused}`;
       assert.equal(await countIsolatedSlots(), 3);
 
