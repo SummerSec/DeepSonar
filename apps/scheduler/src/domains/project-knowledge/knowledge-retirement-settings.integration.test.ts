@@ -287,10 +287,10 @@ test(
         assert.equal(untouched.status, "active");
         assert.deepEqual(await readRetirementPolicyForProject(sql, otherId), inherited);
       });
-      await t.test("#2086 非法存量字段不透出、不随部分修改落库，明确修正后只审计安全值", async () => {
+      await t.test("#2086 损坏的下架字段不阻断其他设置；修正时不得保留非法字段或泄露原值", async () => {
         const id = randomUUID();
         const url = `/projects/${id}/settings`;
-        const fixture = { knowledge_retirement: { idle_days: "30", knowledge_retirement_negative_tasks: 2 } };
+        const fixture = { device_access_enabled: true, knowledge_retirement: { idle_days: "30", knowledge_retirement_negative_tasks: 2 } };
         await sql`INSERT INTO projects(id,name,config_json) VALUES(${id},'invalid-retirement',${sql.json(fixture)})`;
         const request = (payload?: object) => authed.inject({
           method: payload ? "PATCH" : "GET", url, payload,
@@ -300,23 +300,99 @@ test(
         const before = await readRetirementPolicyForProject(sql, id);
         assert.equal(before.idleDaysThreshold, 365);
         assert.equal(before.negativeTasksThreshold, 2);
-        for (const payload of [undefined, { device_access_enabled: true }, { knowledge_retirement: { negative_tasks: 3 } }]) {
-          const rejected = await request(payload);
-          assert.equal(rejected.statusCode, 400, rejected.body);
-          assert.match(rejected.body, /knowledge_retirement/u);
-          assert.doesNotMatch(rejected.body, /"30"/u);
-        }
-        const [retained] = await sql`SELECT config_json,xmin::text AS revision FROM projects WHERE id=${id}`;
-        assert.deepEqual(retained, original);
+        const read = await request();
+        const [unchanged] = await sql`SELECT config_json,xmin::text AS revision FROM projects WHERE id=${id}`;
+        assert.deepEqual(unchanged, original);
+        const paused = await request({ device_access_enabled: false, rules: { maxConcurrentJobs: 0 } });
+        assert.deepEqual([read.statusCode, paused.statusCode], [200, 200]);
+        assert.partialDeepStrictEqual(read.json(), {
+          device_access_enabled: true, knowledge_retirement: { negative_tasks: 2 },
+          knowledge_retirement_issue: { status: "needs_repair", problems: ["idle_days"] },
+          effective_knowledge_retirement: { idle_days: { value: 365, source: "project_invalid" } },
+        });
+        assert.doesNotMatch(read.body, /"30"/u);
+        assert.match(read.json().knowledge_retirement_issue.repair, /idle_days/u);
+        assert.deepEqual(paused.json().knowledge_retirement_issue, read.json().knowledge_retirement_issue);
+        assert.doesNotMatch(paused.body, /"30"/u);
+        const rejected = await request({ knowledge_retirement: { negative_tasks: 3 }, device_access_enabled: true });
+        assert.equal(rejected.statusCode, 400, rejected.body);
+        assert.deepEqual(rejected.json().knowledge_retirement_issue, read.json().knowledge_retirement_issue);
+        assert.doesNotMatch(rejected.body, /"30"/u);
+        const [retained] = await sql`SELECT config_json FROM projects WHERE id=${id}`;
+        assert.deepEqual(retained.config_json, { ...fixture, device_access_enabled: false, rules: { maxConcurrentJobs: 0 } });
         assert.deepEqual(await readRetirementPolicyForProject(sql, id), before);
         const repaired = await request({ knowledge_retirement: { idle_days: 60 } });
         assert.equal(repaired.statusCode, 200, repaired.body);
         assert.deepEqual(repaired.json().knowledge_retirement, { idle_days: 60, negative_tasks: 2 });
+        assert.equal(repaired.json().knowledge_retirement_issue, undefined);
         const entries = await sql`SELECT before_json, after_json FROM audit_logs WHERE project_id=${id}
-          AND action='settings.project_update'`;
-        assert.equal(entries.length, 1);
-        assert.deepEqual(entries[0].before_json, { knowledge_retirement: { idle_days: "[非法值]", negative_tasks: 2 } });
-        assert.deepEqual(entries[0].after_json.knowledge_retirement, { idle_days: 60, negative_tasks: 2 });
+          AND action='settings.project_update' ORDER BY id`;
+        assert.equal(entries.length, 2);
+        assert.equal(Object.hasOwn(entries[0].after_json, "knowledge_retirement"), false);
+        assert.deepEqual(entries[1].before_json, { knowledge_retirement: { idle_days: "[非法值]", negative_tasks: 2 } });
+        assert.deepEqual(entries[1].after_json.knowledge_retirement, { idle_days: 60, negative_tasks: 2 });
+      });
+
+      await t.test("#2086 审计保留非法结构、未知键和被另一别名遮蔽的异常，不记录任意键值", async () => {
+        for (const { stored, before, cleared, patch, after, problem } of [
+          { stored: "损坏内容", problem: "invalid_structure", before: { invalid_structure: true }, cleared: ["invalid_structure"], patch: null, after: null },
+          { stored: ["损坏内容"], problem: "invalid_structure", before: { invalid_structure: true }, cleared: ["invalid_structure"], patch: null, after: null },
+          { stored: { 任意旧键: "损坏内容" }, problem: "unknown_keys", before: { unknown_keys: true }, cleared: ["unknown_keys"], patch: null, after: null },
+          { stored: { idle_days: 30, grace_days: 10 }, problem: "unknown_keys", before: { idle_days: 30, unknown_keys: true },
+            cleared: ["idle_days", "unknown_keys"], patch: null, after: null },
+          { stored: { idle_days: 30, enabled_at: null, 任意旧键: "损坏内容" }, problem: "unknown_keys",
+            before: { idle_days: 30, enabled_at: null, unknown_keys: true }, cleared: ["unknown_keys"],
+            patch: { negative_tasks: 3 }, after: { idle_days: 30, enabled_at: null, negative_tasks: 3 } },
+          { stored: { idle_days: "损坏内容", knowledge_retirement_idle_days: 60 }, problem: "idle_days",
+            before: { idle_days: "[非法值]" }, cleared: undefined, patch: { idle_days: 50 }, after: { idle_days: 50 } },
+          { stored: { idle_days: 60, knowledge_retirement_idle_days: "损坏内容" }, problem: "idle_days",
+            before: { idle_days: "[非法值]" }, cleared: ["idle_days"], patch: { idle_days: null }, after: null },
+        ]) {
+          const id = randomUUID();
+          const url = `/projects/${id}/settings`;
+          await sql`INSERT INTO projects(id,name,config_json) VALUES(${id},${id},${sql.json({ knowledge_retirement: stored })})`;
+          const headers = { authorization: `Bearer ${writer.plaintext}` };
+          const readHeaders = { authorization: `Bearer ${reader.plaintext}` };
+          const policy = await readRetirementPolicyForProject(sql, id);
+          const read = await authed.inject({ method: "GET", url, headers: readHeaders });
+          assert.equal(read.statusCode, 200, read.body);
+          const issue = read.json().knowledge_retirement_issue;
+          assert.equal(issue.status, "needs_repair");
+          assert.deepEqual(issue.problems, [problem]);
+          assert.match(issue.repair, problem === "unknown_keys" ? /移除全部未知键/u : problem === "invalid_structure" ? /清空整项/u : /idle_days/u);
+          assert.doesNotMatch(read.body, /任意旧键|损坏内容|grace_days/u);
+          assert.equal(read.json().effective_knowledge_retirement.idle_days.value, policy.idleDaysThreshold);
+          const paused = await authed.inject({ method: "PATCH", url, headers, payload: { rules: { maxConcurrentJobs: 0 } } });
+          assert.equal(paused.statusCode, 200, paused.body);
+          assert.deepEqual(paused.json().knowledge_retirement_issue, issue);
+          assert.doesNotMatch(paused.body, /任意旧键|损坏内容|grace_days/u);
+          const denied = await authed.inject({ method: "PATCH", url, headers: readHeaders, payload: { knowledge_retirement: null } });
+          assert.equal(denied.statusCode, 403);
+          const invalid = await authed.inject({ method: "PATCH", url, headers, payload: { knowledge_retirement: { 任意新键: "损坏内容" } } });
+          assert.equal(invalid.statusCode, 400);
+          assert.doesNotMatch(invalid.body, /任意新键|损坏内容/u);
+          if (problem !== "unknown_keys") {
+            const rejected = await authed.inject({ method: "PATCH", url, headers, payload: { knowledge_retirement: { negative_tasks: 3 } } });
+            assert.equal(rejected.statusCode, 400);
+            assert.deepEqual(rejected.json().knowledge_retirement_issue, issue);
+          }
+          const [retained] = await sql`SELECT config_json FROM projects WHERE id=${id}`;
+          assert.deepEqual(retained.config_json, { knowledge_retirement: stored, rules: { maxConcurrentJobs: 0 } });
+          assert.deepEqual(await readRetirementPolicyForProject(sql, id), policy);
+          const repair = await authed.inject({ method: "PATCH", url, headers, payload: { knowledge_retirement: patch } });
+          assert.equal(repair.statusCode, 200, repair.body);
+          assert.equal(repair.json().knowledge_retirement_issue, undefined);
+          assert.doesNotMatch(repair.body, /任意旧键|损坏内容|grace_days/u);
+          const rows = await sql`SELECT before_json, after_json FROM audit_logs WHERE project_id=${id}
+            AND action='settings.project_update' ORDER BY id`;
+          assert.equal(rows.length, 2);
+          const row = rows[1];
+          assert.deepEqual(row.before_json, { knowledge_retirement: before });
+          assert.deepEqual(row.after_json, { changed: ["knowledge_retirement"], knowledge_retirement: after,
+            ...(cleared ? { knowledge_retirement_cleared: cleared } : {}) });
+          const [project] = await sql`SELECT config_json FROM projects WHERE id=${id}`;
+          assert.deepEqual(project.config_json, { rules: { maxConcurrentJobs: 0 }, ...(after ? { knowledge_retirement: after } : {}) });
+        }
       });
 
       await t.test("#2086 历史空值按系统默认判定，读与无关修改均不切换到自定义全局值", async () => {

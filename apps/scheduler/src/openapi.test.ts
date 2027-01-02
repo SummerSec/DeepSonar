@@ -216,7 +216,15 @@ test("#2086 项目知识下架设置的 PATCH 输入可清空，GET 和 PATCH �
       enabled_at: { type: "string", nullable: true },
     },
   };
-  const source = { enum: ["project", "project_null", "global", "system_default"] };
+  const source = { enum: ["project", "project_null", "project_invalid", "global", "system_default"] };
+  const knowledge_retirement_issue = {
+    readOnly: true, additionalProperties: false, required: ["status", "problems", "repair"],
+    properties: {
+      status: { enum: ["needs_repair"] },
+      problems: { items: { enum: ["idle_days", "negative_tasks", "enabled_at", "unknown_keys", "invalid_structure"] } },
+      repair: { type: "string" },
+    },
+  };
   const threshold = { properties: { value: { type: "integer" }, source } };
   const effective_knowledge_retirement = {
     readOnly: true, additionalProperties: false, required: ["idle_days", "negative_tasks", "enabled_at"],
@@ -233,11 +241,15 @@ test("#2086 项目知识下架设置的 PATCH 输入可清空，GET 和 PATCH �
   };
   const responses = { "200": { content: { "application/json": { schema: {
     required: ["knowledge_retirement", "effective_knowledge_retirement"],
-    properties: { knowledge_retirement: { ...knowledge_retirement, properties: responseFields }, effective_knowledge_retirement },
+    properties: { knowledge_retirement: { ...knowledge_retirement, properties: responseFields }, effective_knowledge_retirement, knowledge_retirement_issue },
   } } } } };
+  const badRequest = { content: { "application/json": { schema: { required: ["error"] } } } };
+  const badPatch = { content: { "application/json": { schema: {
+    required: ["error"], properties: { knowledge_retirement_issue, issues: { type: "array" }, error_code: { type: "string" } },
+  } } } };
   const expected = { "/projects/{id}/settings": {
-    get: { "x-deepsonar-scope": "agents:read", responses },
-    patch: { "x-deepsonar-scope": "agents:write", requestBody: { content }, responses },
+    get: { "x-deepsonar-scope": "agents:read", responses: { ...responses, "400": badRequest } },
+    patch: { "x-deepsonar-scope": "agents:write", requestBody: { content }, responses: { ...responses, "400": badPatch } },
   } };
   assert.partialDeepStrictEqual(paths, expected);
   const settings = (paths as typeof expected)["/projects/{id}/settings"];

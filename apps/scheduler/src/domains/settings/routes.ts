@@ -50,61 +50,90 @@ export function projectJobQuotaPatchExceedsGlobal(
 
 
 
-const invalidRetirement = { error: "项目 knowledge_retirement 含非法值。请更正对应字段或显式清空覆盖后重试。" };
-
-function projectRetirementOverride(cfg: Record<string, unknown>) {
-  // 修正非法存量值时，审计只记录字段名和占位符，不能把任意旧内容写入日志。
-  const stored = mergeRetirementRules(null, cfg);
-  const raw: Record<string, unknown> = {};
-  for (const [key, field] of Object.entries(ProjectKnowledgeRetirementPatch.unwrap().shape)) {
-    const value = stored[`knowledge_retirement_${key}`];
-    if (value !== undefined) raw[key] = field.safeParse(value).success ? value : "[非法值]";
+function inspectProjectRetirement(cfg: Record<string, unknown>) {
+  const value = cfg.knowledge_retirement;
+  if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
+    return {
+      snapshot: { invalid_structure: true }, overrides: {},
+      issue: {
+        status: "needs_repair", problems: ["invalid_structure"],
+        repair: '原配置不是对象。请提交 {"knowledge_retirement":null} 清空整项，再按需设置。',
+      },
+    };
   }
-  return Object.keys(raw).length ? raw : null;
+  // 先检查原始键：读侧合并会丢掉未知键，并可能用合法别名覆盖非法值。
+  const entries: [string, unknown][] = Object.entries(value ?? {});
+  const snapshot: Record<string, unknown> = {};
+  const overrides: Record<string, unknown> = {};
+  const problems: string[] = [];
+  for (const [key, field] of Object.entries(ProjectKnowledgeRetirementPatch.unwrap().shape)) {
+    const aliases = entries.filter(([name]) => name === key || name === `knowledge_retirement_${key}`);
+    if (!aliases.length) continue;
+    if (aliases.some(([, v]) => !field.safeParse(v).success)) {
+      snapshot[key] = "[非法值]";
+      problems.push(key);
+      continue;
+    }
+    const current = aliases[aliases.length - 1][1];
+    snapshot[key] = current;
+    if (current !== null) overrides[key] = current;
+  }
+  let repair = problems.length ? `请在 knowledge_retirement 中同时更正 ${problems.join("、")}，或将对应字段设为 null 继承全局。` : "";
+  if (entries.some(([name]) => !Object.hasOwn(ProjectKnowledgeRetirementOverrideBody.shape, name))) {
+    snapshot.unknown_keys = true;
+    problems.push("unknown_keys");
+    repair += "提交非空 knowledge_retirement 修改会移除全部未知键，保留未修改的合法字段；整项传 null 会清空全部覆盖。";
+  }
+  return {
+    snapshot: entries.length ? snapshot : null,
+    overrides: entries.length ? ProjectKnowledgeRetirementResponse.parse(overrides) : null,
+    issue: problems.length ? { status: "needs_repair", problems, repair } : undefined,
+  };
 }
 
-function projectRetirementSettings(cfg: Record<string, unknown>, global: Record<string, unknown>) {
-  if (!ProjectKnowledgeRetirementOverrideBody.optional().safeParse(cfg.knowledge_retirement).success) return null;
-  const raw = projectRetirementOverride(cfg);
-  const values = Object.entries(raw ?? {}).filter(([, value]) => value !== null);
-  const policy = resolveRetirementPolicy(mergeRetirementRules(global, cfg));
-  // 存量 null 屏蔽全局值；PATCH 的 null 则删除键，恢复全局继承。
-  const source = (local: unknown, usesDefault: boolean) => {
-    if (local === null) return "project_null";
-    if (local !== undefined) return "project";
-    return usesDefault ? "system_default" : "global";
+function projectRetirementSettings(cfg: Record<string, unknown>, global: Record<string, unknown>,
+  { snapshot, overrides, issue } = inspectProjectRetirement(cfg)) {
+  const merged = mergeRetirementRules(global, cfg);
+  const policy = resolveRetirementPolicy(merged);
+  // 来源按扫描器实际选中的值判定，诊断与审计则检查所有别名。
+  const source = (key: string, usesDefault: boolean) => {
+    if (!Object.hasOwn(snapshot ?? {}, key)) return usesDefault ? "system_default" : "global";
+    if (merged[`knowledge_retirement_${key}`] === null) return "project_null";
+    return usesDefault ? "project_invalid" : "project";
   };
   return {
-    // 仅有存量空值时返回 {}，原样提交也不会触发整项清空。
-    knowledge_retirement: raw ? ProjectKnowledgeRetirementResponse.parse(Object.fromEntries(values)) : null,
+    knowledge_retirement: overrides,
+    knowledge_retirement_issue: issue,
     effective_knowledge_retirement: {
       idle_days: {
         value: policy.idleDaysThreshold,
-        source: source(raw?.idle_days, global.knowledge_retirement_idle_days !== policy.idleDaysThreshold),
+        source: source("idle_days", merged.knowledge_retirement_idle_days !== policy.idleDaysThreshold),
       },
       negative_tasks: {
         value: policy.negativeTasksThreshold,
-        source: source(raw?.negative_tasks, global.knowledge_retirement_negative_tasks !== policy.negativeTasksThreshold),
+        source: source("negative_tasks", merged.knowledge_retirement_negative_tasks !== policy.negativeTasksThreshold),
       },
       enabled_at: {
         value: policy.effectiveAt.at.toISOString(), provisional: policy.effectiveAt.provisional,
-        source: source(raw?.enabled_at, policy.effectiveAt.provisional),
+        source: source("enabled_at", policy.effectiveAt.provisional),
       },
     },
   };
 }
 
 function applyRetirementPatch(cfg: Record<string, unknown>, patch: z.infer<typeof ProjectKnowledgeRetirementPatch>) {
+  const { snapshot, issue } = inspectProjectRetirement(cfg);
   if (patch === null) {
     delete cfg.knowledge_retirement;
-    return;
+    return snapshot;
   }
-  if (!Object.keys(patch).length) return;
-  const current = cfg.knowledge_retirement;
-  if (current !== undefined && (!current || typeof current !== "object" || Array.isArray(current))) {
-    throw new ProjectSettingsRejected(400, invalidRetirement);
+  if (!Object.keys(patch).length) return snapshot;
+  if (issue && issue.problems.some(key => key !== "unknown_keys" && !Object.hasOwn(patch, key))) {
+    throw new ProjectSettingsRejected(400, { error: issue.repair, knowledge_retirement_issue: issue });
   }
-  const stored: Record<string, unknown> = { ...current };
+  // 仅显式修改策略才清理白名单外的存量键；空补丁和其他设置不触碰原记录。
+  const stored: Record<string, unknown> = Object.fromEntries(Object.entries(cfg.knowledge_retirement ?? {})
+    .filter(([name]) => Object.hasOwn(ProjectKnowledgeRetirementOverrideBody.shape, name)));
   for (const [key, value] of Object.entries(patch)) {
     // 只替换本次指定的字段，未触及的存量完整键和 null 原样保留。
     delete stored[`knowledge_retirement_${key}`];
@@ -113,6 +142,7 @@ function applyRetirementPatch(cfg: Record<string, unknown>, patch: z.infer<typeo
   }
   if (Object.keys(stored).length) cfg.knowledge_retirement = stored;
   else delete cfg.knowledge_retirement;
+  return snapshot;
 }
 
 function projectAllowlistResponse(cfg: Record<string, unknown>) {
@@ -366,7 +396,6 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
       }
     }
     const retirement = projectRetirementSettings(cfg, g?.rules_json ?? {});
-    if (!retirement) return reply.code(400).send(invalidRetirement);
     const globalProtocol = parseStoredFindingProtocolConfig(
       ((g?.rules_json ?? {}) as Record<string, unknown>).finding_protocol,
     );
@@ -443,7 +472,9 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
           if (body.finding_protocol === null) delete cfg.finding_protocol;
           else cfg.finding_protocol = body.finding_protocol;
         }
-        if (body.knowledge_retirement !== undefined) applyRetirementPatch(cfg, body.knowledge_retirement);
+        if (body.knowledge_retirement !== undefined) {
+          before.knowledge_retirement = applyRetirementPatch(cfg, body.knowledge_retirement);
+        }
         if (body.device_access_enabled !== undefined) {
           // 默认关：null 清除。设备租约的发放前置就是这里的 opt-in。
           if (body.device_access_enabled === null) delete cfg.device_access_enabled;
@@ -493,16 +524,13 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
         } catch (error) {
           throw new ProjectSettingsRejected(400, { error: error instanceof Error ? error.message : "invalid finding protocol" });
         }
-        const retirement = projectRetirementSettings(cfg, g?.rules_json ?? {});
-        if (!retirement) throw new ProjectSettingsRejected(400, invalidRetirement);
+        const inspection = inspectProjectRetirement(cfg);
+        const retirement = projectRetirementSettings(cfg, g?.rules_json ?? {}, inspection);
         await tx`UPDATE projects SET config_json = ${tx.json(cfg as never)} WHERE id = ${id}`;
         await scrubIgnoredProjectRoleConfigIdentity(tx, id);
         if (body.knowledge_retirement !== undefined) {
-          const previous = projectRetirementOverride(p.config_json ?? {});
-          const next = projectRetirementOverride(cfg);
-          before.knowledge_retirement = previous;
-          after.knowledge_retirement = next;
-          const cleared = Object.keys(previous ?? {}).filter(key => !Object.hasOwn(next ?? {}, key));
+          after.knowledge_retirement = inspection.snapshot;
+          const cleared = Object.keys(before.knowledge_retirement ?? {}).filter(key => !Object.hasOwn(inspection.snapshot ?? {}, key));
           if (cleared.length) after.knowledge_retirement_cleared = cleared;
         }
         const entry = {
