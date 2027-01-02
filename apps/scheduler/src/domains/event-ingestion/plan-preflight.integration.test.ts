@@ -371,6 +371,61 @@ test(
           assert.equal(children[0].agent_snapshot_json.credential_id, fx.first);
           assert.equal(children[0].agent_snapshot_json.model, "other");
         });
+
+        await t.test("普通 Hub 在首个任务写入后冷却：整批回滚，修正后用新键提交，重放只写一次", async () => {
+          const fx = await setup(false);
+          await sql`UPDATE canvases SET target_json=target_json - 'plan_objective' WHERE id=${fx.canvas}`;
+          await sql`UPDATE credentials SET health_status='ok', model_catalog_json=${sql.json([model, "other"])},
+            model_catalog_fetched_at=now() WHERE id=${fx.first}`;
+          const intent = { role: "review", from: [fx.root], description: "核对合成样本的字段",
+            prompt: "请核对合成样本中的字段，逐条比对输入和输出，记录缺失的字段与格式差异。" };
+          const first = { ...intent, description: "核对合成样本的格式", provider: "anthropic", model_ref: "route/other" };
+          const key = randomUUID();
+          const noWrites = async () => {
+            assert.equal((await h.children(fx.hub)).length, 0);
+            assert.equal((await sql`SELECT 1 FROM canvas_nodes WHERE canvas_id=${fx.canvas} AND node_type<>'root'`).length, 0);
+            assert.equal((await sql`SELECT 1 FROM events WHERE job_id=${fx.hub} AND type='hub_decision'`).length, 0);
+            assert.equal((await sql`SELECT 1 FROM event_dedup WHERE job_id=${fx.hub}`).length, 0);
+          };
+          const invalid = await h.invoke(fx.hub, "submit_hub_decision", { intents: [first, { ...intent, from: [randomUUID()] }] });
+          assert.equal(invalid.statusCode, 422, invalid.payload);
+          assert.equal(invalid.json().error_code, "invalid_node_ref", invalid.payload);
+          await noWrites();
+
+          // 第一个 Job 已写入，首个节点等待锁时，第二个任务的模型进入冷却。
+          const { pending } = await sql.begin(async tx => {
+            await tx`LOCK TABLE canvas_nodes IN SHARE MODE`;
+            const pending = Promise.resolve(h.invoke(fx.hub, "submit_hub_decision", { intents: [first, intent] }, key));
+            await waitForWrite(tx, /INSERT INTO canvas_nodes/);
+            coolDownModel(fx.first, model);
+            return { pending };
+          });
+          const rejected = await pending;
+          assert.equal(rejected.statusCode, 422, rejected.payload);
+          assert.equal(rejected.json().error_code, "invalid_model");
+          assert.equal(rejected.json().path, "intents.1.model_ref");
+          assert.equal(rejected.json().repair.category, "model_correctable");
+          assert.equal(rejected.json().retryable, true);
+          assert.ok(rejected.json().repair.next_action);
+          await noWrites();
+
+          coolDownModel(fx.peer, "other");
+          const corrected = { intents: [first, { ...intent, model_ref: "route/other" }] };
+          const newKey = randomUUID();
+          const accepted = await h.invoke(fx.hub, "submit_hub_decision", corrected, newKey);
+          assert.equal(accepted.statusCode, 200, accepted.payload);
+          const replay = await h.invoke(fx.hub, "submit_hub_decision", corrected, newKey);
+          assert.equal(replay.statusCode, 200, replay.payload);
+          assert.deepEqual(replay.json(), accepted.json());
+          const children = await h.children(fx.hub);
+          assert.equal(children.length, 2);
+          for (const child of children) {
+            assert.equal(child.agent_snapshot_json.credential_id, fx.first);
+            assert.equal(child.agent_snapshot_json.upstream_model, "other");
+          }
+          assert.equal((await sql`SELECT 1 FROM canvas_nodes WHERE canvas_id=${fx.canvas} AND node_type='intent'`).length, 2);
+          assert.equal((await sql`SELECT 1 FROM events WHERE job_id=${fx.hub} AND type='hub_decision'`).length, 1);
+        });
       });
 
       await t.test("#2054 Control API 预检含空字符的 Intent，同键重试只创建一个任务", async () => {

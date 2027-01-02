@@ -42,9 +42,9 @@ type PlanModel = Pick<AgentRuntimeSnapshot, "credential_id" | "credential_provid
 
 type PreparedEntry = { owner: unknown; prepared: { snapshot: PlanModel } };
 
-export function planModelCoolingDown(snapshot: PlanModel): boolean {
+export function coolingSnapshotModel(snapshot: PlanModel): string | null {
   const model = snapshotUpstreamModel(snapshot);
-  return Boolean(snapshot.credential_id && model && modelCoolingDown(snapshot.credential_id, model));
+  return snapshot.credential_id && model && modelCoolingDown(snapshot.credential_id, model) ? model : null;
 }
 
 export interface PreflightedPlan<TPrepared extends PreparedEntry = PreparedEntry> {
@@ -244,7 +244,7 @@ export async function planPreflightStatus(
     || watermarks.trusted_selected_count !== preflighted.runtimeImageVersionIds.length) return "stale";
   // 网关冷却只在进程内生效。每次写事务重试都要在水印查询之后复查本批实际选中的模型。
   for (const { prepared } of preflighted.preparedByTaskId.values()) {
-    if (planModelCoolingDown(prepared.snapshot)) return "cooled";
+    if (coolingSnapshotModel(prepared.snapshot)) return "cooled";
   }
   return "fresh";
 }
@@ -299,7 +299,7 @@ export async function runPlanPreflight<TPrepared extends PreparedEntry>(
 function admittedPeer(prior: PlanModel, next: PlanModel): boolean {
   const peer = prior.credential_selection?.candidates.find(c => c.credential_id === next.credential_id);
   return peer !== undefined && (peer.skipped === null || peer.skipped === "at_capacity")
-    && next.credential_selection?.error_code === null && !planModelCoolingDown(next)
+    && next.credential_selection?.error_code === null && !coolingSnapshotModel(next)
     && next.credential_provider === prior.credential_provider && next.agent_cli === prior.agent_cli
     && next.pi_provider === prior.pi_provider && snapshotUpstreamModel(next) === snapshotUpstreamModel(prior);
 }
@@ -354,9 +354,9 @@ export async function resolvePreparedPlanTasks<TPrepared extends PreparedEntry>(
   for (let i = 0; i < params.tasks.length; i += 1) {
     const taskId = params.tasks[i]!.id;
     const prior = cooledTasks?.get(taskId)?.prepared.snapshot;
-    const cooled = prior && planModelCoolingDown(prior);
-    const entry = cooled ? await params.prepareTask(i, snapshotUpstreamModel(prior)) : await params.prepareTask(i);
-    if (prior && (cooled || planModelCoolingDown(prior)) && !admittedPeer(prior, entry.prepared.snapshot)) {
+    const cooledModel = prior && coolingSnapshotModel(prior);
+    const entry = cooledModel ? await params.prepareTask(i, cooledModel) : await params.prepareTask(i);
+    if (prior && (cooledModel || coolingSnapshotModel(prior)) && !admittedPeer(prior, entry.prepared.snapshot)) {
       throw planModelUnavailable(`plan.tasks.${i}`);
     }
     preparedByTaskId.set(taskId, entry);

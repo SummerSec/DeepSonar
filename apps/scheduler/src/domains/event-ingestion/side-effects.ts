@@ -48,7 +48,7 @@ import {
   roleNameForJobType,
   type AgentRuntimeSnapshot,
 } from "../role-runtime-snapshot/index.js";
-import { planModelCoolingDown, resolvePreparedPlanTasks, runPlanPreflight, type PreflightedPlan } from "./plan-preflight.js";
+import { coolingSnapshotModel, resolvePreparedPlanTasks, runPlanPreflight, type PreflightedPlan } from "./plan-preflight.js";
 import type { EventIngestionTransaction } from "./application.js";
 import {
   assertHubDecisionCanvasReferences,
@@ -65,7 +65,7 @@ import {
   invalidRuntimeImage,
   invalidAgentCli,
   invalidCredential,
-  invalidModel, planModelUnavailable,
+  invalidModel,
   invalidVerification,
   isHubRuntimeImageResolutionError,
 } from "../../control-input.js";
@@ -100,7 +100,7 @@ import { resolveReportCitations, type ReportAssetCitation } from "../../report-c
 import { resolveReportOpenUI } from "../../report-openui.js";
 import { validateCompletionRecoveryDecision, applyCompletionRecoveryDecision } from "../job-attempt/recovery.js";
 import { selectModelsForRequirements } from "../provider-adapter/index.js";
-import { modelCoolingDown } from "../provider-adapter/model-catalog-health.js";
+import { modelCoolingDown, ModelCoolingDownError } from "../provider-adapter/model-catalog-health.js";
 import { findCompletionProhibition } from "../../prompt-completion-conflict.js";
 import { computeHubDecisionRevision, type HubDecisionRevisionLookup } from "../hub-orchestration/decision-revision.js";
 
@@ -1213,7 +1213,11 @@ export function createEventIngestionSideEffectApplication(
     }
     if (deferredCatalog) await upsertSharedAssetFrozenCatalog(tx as unknown as typeof sql,
       job.project_id as string, deferredCatalog.revision, deferredCatalog.assets);
-    if (extras.planTask && planModelCoolingDown(snapshot)) throw planModelUnavailable(prepared.intentPathPrefix);
+    const cooledModel = coolingSnapshotModel(snapshot);
+    if (cooledModel) {
+      const error = new ModelCoolingDownError(cooledModel);
+      throw classifyHubSnapshotControlError(error, { intentPathPrefix: prepared.intentPathPrefix }) ?? error;
+    }
     const [roleJob] = await tx`
       INSERT INTO jobs ${tx({
         project_id: job.project_id as string,
