@@ -1,5 +1,6 @@
 import {
   assetFacets, DeviceLeaseReleaseResponse, type AssetClassification, type AssetClassificationDetail, type AssetClassificationOverride,
+  type AttemptFailureCode, type AttemptRecovery,
   type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
   type SharedAssetArtifactRole, type SharedAssetDirectorySort, type SharedAssetLifecycle, type SharedAssetListStatus,
   type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
@@ -232,6 +233,7 @@ export interface DashboardOps {
       utilization: number | null;
     };
     failure_reasons: DashboardStatusBucket[];
+    manual_recovery: { manual_rerun: number; recovered: number; ratio: number | null };
   };
 }
 
@@ -1038,7 +1040,12 @@ export interface ContextDiagnostics {
   };
 }
 
-export interface JobAttemptSummary {
+export interface AttemptDiagnostic {
+  failure_reason: AttemptFailureCode | null;
+  recovery: AttemptRecovery | null;
+}
+
+export interface JobAttemptSummary extends AttemptDiagnostic {
   id: string;
   attempt_no: number;
   status: string;

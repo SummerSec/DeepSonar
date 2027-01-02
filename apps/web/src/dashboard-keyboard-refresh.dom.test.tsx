@@ -378,6 +378,7 @@ test("DashboardPage keyboard activation from KPI jumps into queue tablist and sw
       by_role: [],
       concurrency: { active: 1, waiting_human: 1, global_cap: 8, utilization: 0.125 },
       failure_reasons: [],
+      manual_recovery: { manual_rerun: 0, recovered: 0, ratio: null },
     },
   };
 
@@ -594,6 +595,7 @@ test("#1805 DashboardPage 发现结构展示 refuted/inconclusive/false_positive
       by_role: [],
       concurrency: { active: 0, waiting_human: 0, global_cap: 8, utilization: 0 },
       failure_reasons: [],
+      manual_recovery: { manual_rerun: 0, recovered: 0, ratio: null },
     },
   };
 
@@ -797,6 +799,7 @@ test("#1805 超过默认 500 条加载窗口时，点击图例显示已加载 0 
         by_role: [],
         concurrency: { active: 0, waiting_human: 0, global_cap: 8, utilization: 0 },
         failure_reasons: [],
+        manual_recovery: { manual_rerun: 0, recovered: 0, ratio: null },
       },
     }),
     dashboardUsage: async () => ({
@@ -1338,6 +1341,7 @@ test("#1988 DashboardKpiGrid counts only execution slots in concurrency quota an
             utilization: params.globalCap ? Number((params.running / params.globalCap).toFixed(4)) : null,
           },
           failure_reasons: [],
+          manual_recovery: { manual_rerun: 0, recovered: 0, ratio: null },
         },
       }
       : null;

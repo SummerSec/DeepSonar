@@ -1,4 +1,5 @@
 import { X } from "@phosphor-icons/react";
+import { failureReasonLabel } from "../../AttemptFailure";
 import {
   Activity,
   ActivityAlert,
@@ -610,7 +611,7 @@ export function DashboardKeySignals({
             <div className="flex flex-wrap items-center gap-1.5" aria-label="高频失败原因">
               {ops.jobs.failure_reasons.slice(0, 4).map((reason) => (
                 <span key={reason.key} className="ds-sb-tag is-down font-mono">
-                  {reason.key} · {reason.count}
+                  {failureReasonLabel(reason.key)} · {reason.count}
                 </span>
               ))}
             </div>

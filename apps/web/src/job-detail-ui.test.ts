@@ -39,10 +39,10 @@ test("设备诊断只展示分类原因，截断的租约列表不改变历史�
     ...unbound, snapshot_requirement: { transport: "hdc" }, role_matched: true,
     state: "attempted_no_lease", attempts_truncated: true, leases_truncated: true, lease_count: 33,
     attempts: [
-      { attempt_id: "d", attempt_no: 4, state: "attempted_no_lease", reason: "尚无记录" },
-      { attempt_id: "c", attempt_no: 3, state: "lease_unrecorded", reason: "没有设备失败码" },
-      { attempt_id: "b", attempt_no: 2, state: "acquire_failed", reason: "申请被拒" },
-      { attempt_id: "a", attempt_no: 1, state: "lease_recorded_unverified", reason: "已记录租约" },
+      { attempt_id: "d", attempt_no: 4, state: "attempted_no_lease", reason: "尚无记录", failure_reason: null, recovery: null },
+      { attempt_id: "c", attempt_no: 3, state: "lease_unrecorded", reason: "没有设备失败码", failure_reason: null, recovery: null },
+      { attempt_id: "b", attempt_no: 2, state: "acquire_failed", reason: "申请被拒", failure_reason: null, recovery: null },
+      { attempt_id: "a", attempt_no: 1, state: "lease_recorded_unverified", reason: "已记录租约", failure_reason: null, recovery: null },
     ],
     leases: [{ attempt_id: null, device_key: "emulator", rig_id: "lab", state: "released" }],
   };
