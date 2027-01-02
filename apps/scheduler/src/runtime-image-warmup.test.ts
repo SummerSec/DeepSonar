@@ -122,7 +122,9 @@ test("/health ready fails closed when OpenSandbox server is down", async () => {
   assert.equal(body.ok, true);
   assert.equal(body.ready, false);
   assert.equal(body.opensandbox.level, "error");
-  assert.equal(body.opensandbox.domain, "127.0.0.1:8080");
+  assert.equal(body.opensandbox.domain, "<redacted>");
+  assert.equal(body.opensandbox.error, "OPENSANDBOX_MANAGEMENT_UNAVAILABLE");
+  assert.equal(body.opensandbox.checkedAt, "2026-01-01T00:00:00.000Z");
   assert.equal(body.opensandbox.ready, false);
   assert.equal(body.opensandbox.upload_circuit.state, "closed");
   // #1119：/health 必须同时暴露 create 熔断状态，让失稳窗可由运维与冒烟直接读取。
@@ -460,6 +462,8 @@ test("#1119 /health surfaces create circuit open and half_open states", async ()
     recordOpenSandboxProvisionFailure("DOCKER::SANDBOX_START_FAILED");
     const open = (await app.inject({ method: "GET", url: "/health" })).json();
     assert.equal(open.opensandbox.create_circuit.state, "open");
+    assert.equal(open.ready, false);
+    assert.equal(open.opensandbox.ready, false);
     assert.match(String(open.opensandbox.create_circuit.lastTripReason), /SANDBOX_START_FAILED/);
     assert.ok(open.opensandbox.create_circuit.openedAt);
     // 冷却后 half_open：/health 必须如实反映 canary 放行状态。
@@ -467,6 +471,8 @@ test("#1119 /health surfaces create circuit open and half_open states", async ()
     assert.equal(openSandboxCreateCircuitAllowsClaim().canary, true);
     const half = (await app.inject({ method: "GET", url: "/health" })).json();
     assert.equal(half.opensandbox.create_circuit.state, "half_open");
+    assert.equal(half.ready, true);
+    assert.equal(half.opensandbox.ready, true);
   } finally {
     resetOpenSandboxCreateCircuitForTests();
     await app.close();

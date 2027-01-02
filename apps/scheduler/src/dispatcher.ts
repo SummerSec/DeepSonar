@@ -43,7 +43,7 @@ import { reserveInitialSharedAssetDeliveries, settleInitialSharedAssetDeliveries
 import { materializeReservedInitialAssets, planAttemptSharedAssetsPreparation, settleFailedInitialSharedAssetsPreparation } from "./shared-asset-request-control.js";
 import { prepareWorkspaceSnapshotMountsForJob } from "./domains/workspace-snapshots/index.js";
 import { executeReal, preparePlatformCapability, type PreparedPlatformCapability } from "./executor-real.js";
-import { inc, observe } from "./metrics.js";
+import { inc, observe, setGauge } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager, workspaceSnapshotVolumeManager } from "./runtime.js";
 import {
   acquireSharedAssetPreparation, cleanupSharedAssetsForJob, recordDockerVolumeAllocation, SharedAssetLifecycleConflictError,
@@ -333,6 +333,20 @@ export async function drainInFlight(timeoutMs = 15_000): Promise<void> {
 }
 
 let platformClaimsPauseLogged: string | null = null;
+let openSandboxPauseReason: string | null = null;
+
+// 仅记录管理面门禁的变化。持续失败时保留最新原因，恢复后仍须检查其他门禁。
+function recordOpenSandboxClaimGate(reason: string | null, checkedAt: string | null): void {
+  const previous = openSandboxPauseReason;
+  openSandboxPauseReason = reason;
+  if ((previous === null) === (reason === null)) return;
+  const state = reason === null ? "resumed" : "paused";
+  setGauge("deepsonar_opensandbox_management_claims_paused", reason === null ? 0 : 1);
+  inc("deepsonar_opensandbox_management_claim_transitions_total", { state });
+  const event = JSON.stringify({ ops_event: `opensandbox.management.claims_${state}`, checkedAt, reason: reason ?? previous });
+  if (reason === null) console.info(event);
+  else console.error(event);
+}
 
 /** Log the platform claim pause once per reason instead of on every dispatch wake-up. */
 function logPlatformClaimsPaused(reason: string | null): void {
@@ -378,11 +392,10 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
   if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
     const server = await refreshOpenSandboxServerStatus();
     if (!openSandboxAllowsDispatch(server)) {
-      console.error(
-        `[dispatcher] OPENSANDBOX_SERVER ${server.level} at ${server.domain}: new claims paused`,
-      );
+      recordOpenSandboxClaimGate(server.error ?? server.level, server.checkedAt);
       return [];
     }
+    recordOpenSandboxClaimGate(null, server.checkedAt);
     const upload = await probeOpenSandboxUploadBeforeDispatch();
     if (!upload.ok) {
       const { state, lastTripReason } = openSandboxUploadCircuitStatus();

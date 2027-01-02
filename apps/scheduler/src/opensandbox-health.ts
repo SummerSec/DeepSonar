@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { config } from "./config.js";
 import { workerIsDispatchable } from "./domains/worker-nodes/model.js";
 import { listWorkerNodes, workerStaleAfterMs } from "./domains/worker-nodes/registry.js";
@@ -19,7 +20,9 @@ export type OpenSandboxHealthRuntime = {
 };
 
 const CACHE_MS = 5_000;
-const PROBE_TIMEOUT_MS = 5_000;
+// 所有重试共用一个截止时间，给 Compose 的健康检查留出响应时间。
+const PROBE_TIMEOUT_MS = 4_000;
+const listResponse = z.object({ items: z.array(z.unknown()) });
 /** Extra attempts after the first failure; total tries = 1 + length. */
 const DEFAULT_PROBE_RETRY_DELAYS_MS = [150, 150] as const;
 
@@ -46,11 +49,11 @@ export function resetOpenSandboxServerStatusForTests(): void {
   refreshRunning = null;
 }
 
-export function sanitizeOpenSandboxHealthError(error: unknown, apiKey: string): string {
-  let message = error instanceof Error ? error.message : String(error);
-  const secrets = [apiKey, process.env.OPEN_SANDBOX_API_KEY ?? ""].filter((value) => value.length > 0);
-  for (const secret of secrets) message = message.split(secret).join("<redacted>");
-  return message.replace(/\s+/g, " ").trim().slice(0, 240);
+// 公开健康接口和调度日志只接受固定原因码，不透传异常文本或连接信息。
+export function sanitizeOpenSandboxHealthError(error: unknown): string {
+  const message = error instanceof Error ? error.message : error;
+  return typeof message === "string" && /^OPENSANDBOX_MANAGEMENT_(TIMEOUT|HTTP_[1-5]\d{2}|INVALID_RESPONSE|KEY_MISSING)$/.test(message)
+    ? message : "OPENSANDBOX_MANAGEMENT_UNAVAILABLE";
 }
 
 function defaultRuntime(): OpenSandboxHealthRuntime {
@@ -64,19 +67,21 @@ function defaultRuntime(): OpenSandboxHealthRuntime {
 
 /** Same authenticated, read-only List contract as deploy/opensandbox/management-health.py.
  * A healthy management API does not prove sandbox creation or clear the create circuit. */
-export async function probeOpenSandboxManagement(input: { domain: string; apiKey: string; protocol: string }): Promise<void> {
+export async function probeOpenSandboxManagement(
+  input: { domain: string; apiKey: string; protocol: string },
+  signal = AbortSignal.timeout(PROBE_TIMEOUT_MS),
+): Promise<void> {
   if (!input.apiKey.trim()) throw new Error("OPENSANDBOX_MANAGEMENT_KEY_MISSING");
   try {
     const response = await fetch(`${input.protocol}://${input.domain}/v1/sandboxes?page=1&pageSize=1`, {
-      method: "GET", headers: { "OPEN-SANDBOX-API-KEY": input.apiKey }, redirect: "error",
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      method: "GET", headers: { "OPEN-SANDBOX-API-KEY": input.apiKey }, redirect: "manual", signal,
     });
     if (response.status !== 200) {
       await response.body?.cancel();
-      throw new Error("management List failed");
+      throw new Error(`OPENSANDBOX_MANAGEMENT_HTTP_${response.status}`);
     }
     const reader = response.body?.getReader();
-    if (!reader) throw new Error("missing List response");
+    if (!reader) throw new Error("OPENSANDBOX_MANAGEMENT_INVALID_RESPONSE");
     const chunks: Uint8Array[] = [];
     let size = 0;
     try {
@@ -84,21 +89,23 @@ export async function probeOpenSandboxManagement(input: { domain: string; apiKey
         const chunk = await reader.read();
         if (chunk.done) break;
         size += chunk.value.length;
-        if (size > 65536) throw new Error("oversized List response");
+        if (size > 65536) throw new Error("OPENSANDBOX_MANAGEMENT_INVALID_RESPONSE");
         chunks.push(chunk.value);
       }
     } finally {
       await reader.cancel();
     }
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { items?: unknown } | null;
-    if (!body || !Array.isArray(body.items)) throw new Error("invalid List response");
-  } catch {
-    throw new Error("OPENSANDBOX_MANAGEMENT_UNAVAILABLE");
+    const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!listResponse.safeParse(body).success) throw new Error("OPENSANDBOX_MANAGEMENT_INVALID_RESPONSE");
+  } catch (error) {
+    if (signal.aborted) throw new Error("OPENSANDBOX_MANAGEMENT_TIMEOUT");
+    if (error instanceof SyntaxError) throw new Error("OPENSANDBOX_MANAGEMENT_INVALID_RESPONSE");
+    throw new Error(sanitizeOpenSandboxHealthError(error));
   }
 }
 
-async function defaultProbe(): Promise<void> {
-  await probeOpenSandboxManagement(config.runtime.openSandbox);
+async function defaultProbe(signal: AbortSignal): Promise<void> {
+  await probeOpenSandboxManagement(config.runtime.openSandbox, signal);
 }
 
 export type OpenSandboxHealthRefreshOptions = {
@@ -112,27 +119,31 @@ async function sleepMs(ms: number): Promise<void> {
 }
 
 async function probeWithBoundedRetries(
-  probe: () => Promise<void>,
+  probe: typeof defaultProbe,
   options: OpenSandboxHealthRefreshOptions = {},
 ): Promise<void> {
   const delays = options.retryDelaysMs ?? DEFAULT_PROBE_RETRY_DELAYS_MS;
   const sleep = options.sleep ?? sleepMs;
-  let lastError: unknown;
+  const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
   for (let attempt = 0; ; attempt++) {
     try {
-      await probe();
+      await probe(signal);
       return;
     } catch (error) {
-      lastError = error;
-      if (attempt >= delays.length) break;
+      if (signal.aborted || attempt >= delays.length) throw error;
       await sleep(delays[attempt]!);
     }
   }
-  throw lastError;
+}
+
+function recordCheck(status: Omit<OpenSandboxServerStatus, "checkedAt">): OpenSandboxServerStatus {
+  checkedAtMs = Date.now();
+  current = { ...status, checkedAt: new Date(checkedAtMs).toISOString() };
+  return { ...current };
 }
 
 export async function refreshOpenSandboxServerStatus(
-  probe: () => Promise<void> = defaultProbe,
+  probe: typeof defaultProbe = defaultProbe,
   runtime: OpenSandboxHealthRuntime = defaultRuntime(),
   options: OpenSandboxHealthRefreshOptions = {},
 ): Promise<OpenSandboxServerStatus> {
@@ -149,7 +160,6 @@ export async function refreshOpenSandboxServerStatus(
     return { ...current };
   }
   refreshRunning = (async () => {
-    const checkedAt = new Date().toISOString();
     if (probe === defaultProbe && runtime.provider === "opensandbox" && !config.runtime.openSandbox.kubernetes) {
       try {
         const now = Date.now();
@@ -157,42 +167,23 @@ export async function refreshOpenSandboxServerStatus(
         const ready = (await listWorkerNodes()).filter((node) => workerIsDispatchable(node, now, staleAfterMs, "isolated"));
         const remotes = ready.filter((node) => node.kind === "remote");
         if (remotes.length > 0) {
-          current = {
-            level: "ok",
-            domain: remotes.length === 1 ? remotes[0]!.endpoint : "registry",
-            checkedAt,
-            error: null,
-          };
-          checkedAtMs = Date.now();
-          return { ...current };
+          return recordCheck({
+            level: "ok", domain: remotes.length === 1 ? remotes[0]!.endpoint : "registry", error: null,
+          });
         }
       } catch {
         /* fall through to the single-endpoint probe */
       }
     }
     if (!runtime.apiKey.trim()) {
-      current = {
-        level: "unconfigured",
-        domain: runtime.domain,
-        checkedAt,
-        error: "OPEN_SANDBOX_API_KEY missing",
-      };
-      checkedAtMs = Date.now();
-      return { ...current };
+      return recordCheck({ level: "unconfigured", domain: runtime.domain, error: "OPENSANDBOX_MANAGEMENT_KEY_MISSING" });
     }
     try {
       await probeWithBoundedRetries(probe, options);
-      current = { level: "ok", domain: runtime.domain, checkedAt, error: null };
+      return recordCheck({ level: "ok", domain: runtime.domain, error: null });
     } catch (error) {
-      current = {
-        level: "error",
-        domain: runtime.domain,
-        checkedAt,
-        error: sanitizeOpenSandboxHealthError(error, runtime.apiKey),
-      };
+      return recordCheck({ level: "error", domain: runtime.domain, error: sanitizeOpenSandboxHealthError(error) });
     }
-    checkedAtMs = Date.now();
-    return { ...current };
   })();
   try {
     return await refreshRunning;
