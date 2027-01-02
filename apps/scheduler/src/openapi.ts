@@ -39,7 +39,7 @@ const AttemptDiagnosticProperties = {
   failure_reason: { type: "string", nullable: true, enum: [...AttemptFailureCode.options, null],
     description: "单次执行的结构化失败分类。other 表示现有记录未确认具体原因，非失败执行为 null。" },
   recovery: { type: "string", nullable: true, enum: [...AttemptRecovery.options, null],
-    description: "重试方式，不表示重试成功。人工重跑必须有指向本次失败与直接后继的审计。尚未记录到后续执行为 none，有后续执行但来源未确认为 unknown，非失败执行为 null。" },
+    description: "重试方式与执行结果分别记录。准备重试和准入延期为 auto_provision_retry，其他有平台调度证据的重试为 auto_retry。人工重跑必须有指向本次失败与直接后继的审计。尚未记录到后续执行为 none，有后续执行但来源未确认为 unknown，非失败执行为 null。" },
 };
 
 const TaskContractFeedbackSchema = {
@@ -1190,7 +1190,7 @@ const OPS: Op[] = [
                       type: "object", required: ["manual_rerun", "recovered", "ratio"],
                       properties: {
                         manual_rerun: { type: "integer", minimum: 0, description: "人工重跑且直接后继成功的失败执行数" },
-                        recovered: { type: "integer", minimum: 0, description: "仅计来源可确认为人工重跑或自动准备重试，且直接后继成功的失败执行数" },
+                        recovered: { type: "integer", minimum: 0, description: "仅计来源可确认为人工重跑或平台自动重试，且直接后继成功的失败执行数" },
                         ratio: { type: "number", nullable: true, description: "manual_rerun / recovered，无符合条件的样本时为 null，不能按 0% 展示" },
                       },
                     },
@@ -2309,7 +2309,7 @@ const OPS: Op[] = [
           },
           device_binding: {
             type: "object",
-            description: "#1211 设备绑定诊断：区分未声明需求、申请未发生、角色无需设备、已申请但未记录租约、设备失败码导致的申请失败、非设备 provision 失败的可疑未记录、有租约但无连接结果，并按 Attempt 分档（最多 20 个 Attempt、32 条租约，超出显式截断）。acquire_failed 只认 job_attempts.outcome_json.reason 里的设备失败码，不从「Attempt 失败」反推调用过 broker；lease_unrecorded 覆盖 job_attempts.status 中除 active 外的全部终态（succeeded/failed/timeout/orphan/cancelled/interrupted/unknown）与带错误记录的无租约情形，终态原因不复读原文。只读投影，不申请租约、不改调度判断；connection_result_recorded 为 false 时不得解释为连接失败。",
+            description: "#1211 设备绑定诊断：区分未声明需求、尚无执行记录、角色无需设备、申请进度未确认、设备申请失败、申请结果未记录及有租约但无连接结果，并按 Attempt 分档（最多 20 个 Attempt、32 条租约，超出显式截断）。acquire_failed 只认同次执行的结构化设备失败码（优先 outcome_json.reason，缺失时读取 state_json.outcome.reason），不从「Attempt 失败」反推调用过 broker；lease_unrecorded 覆盖 job_attempts.status 中除 active 外的全部终态（succeeded/failed/timeout/orphan/cancelled/interrupted/unknown）与带错误记录的无租约情形，终态原因不复读原文。只读投影，不申请租约、不改调度判断；connection_result_recorded 为 false 时不得解释为连接失败。",
             properties: {
               state: { type: "string", enum: ["not_declared", "not_attempted", "not_applying", "attempted_no_lease", "acquire_failed", "lease_unrecorded", "lease_recorded_unverified"] },
               reason: { type: "string" },

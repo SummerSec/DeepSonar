@@ -158,13 +158,15 @@ test("人工恢复比例只统计来源明确且下一次执行成功的失败�
     { failure_code: "sandbox_start_failed", recovery: "manual_rerun", recovered: true, count: 1 },
     { failure_code: "sandbox_start_failed", recovery: "manual_rerun", recovered: false, count: 2 },
     { failure_code: "provision_retry", recovery: "auto_provision_retry", recovered: true, count: 3 },
+    { failure_code: "pi_stream_truncated", recovery: "auto_retry", recovered: true, count: 1 },
+    { failure_code: "pi_stream_truncated", recovery: "auto_retry", recovered: false, count: 1 },
     { failure_code: "egress_port_conflict", recovery: "unknown", recovered: false, count: 1 },
     { failure_code: "timeout", recovery: "none", recovered: false, count: 1 },
   ] });
-  assert.deepEqual(jobs.manual_recovery, { manual_rerun: 1, recovered: 4, ratio: 0.25 });
+  assert.deepEqual(jobs.manual_recovery, { manual_rerun: 1, recovered: 5, ratio: 0.2 });
   assert.deepEqual(jobs.failure_reasons, [
     { key: "provision_retry", count: 3 }, { key: "sandbox_start_failed", count: 3 },
-    { key: "egress_port_conflict", count: 1 }, { key: "timeout", count: 1 },
+    { key: "pi_stream_truncated", count: 2 }, { key: "egress_port_conflict", count: 1 }, { key: "timeout", count: 1 },
   ]);
 });
 

@@ -201,6 +201,86 @@ if (testDatabaseUrl) {
         assert.deepEqual(attempts.map(row => row.recovery), [null, null, "manual_rerun"]);
         assert.deepEqual((await ops()).manual_recovery, before);
       });
+      await t.test("调度器终态原因逐条进入作业、设备、运营与监控，空白主字段从同次状态读取", async () => {
+        const id = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${id}, ${projectId}, ${canvasId}, 'test', 'orphan', ${sql.json({})})`;
+        const codes = ["reaper_inflight_tool_stalled", "task_contract_blocked", "provision_effect_unknown",
+          "platform_status_summary_interrupted_after_claim", "pty_recovery_execution_unauthorized",
+          "gateway_request_budget_history_missing", "gateway_request_budget_invalid", "platform_recovery_deadline",
+          "platform_recovery_stop", "platform_recovery_exhausted", "completion_repair_exhausted", "repair_deadline_exhausted",
+          "plan_objective_stopped", "repair_token_exhausted", "deterministic_verify_fallback"];
+        for (const [i, code] of codes.entries()) {
+          const reason = ` \t${code}\n `;
+          await sql`INSERT INTO job_attempts (job_id, attempt_no, status, outcome_json, state_json, finished_at)
+            VALUES (${id}, ${i + 1}, ${i >= 2 && i <= 6 ? "orphan" : "failed"},
+              ${sql.json({ reason: i % 2 ? " \t " : reason })}, ${sql.json({ outcome: { reason } })}, now())`;
+        }
+        const detail = detailSchema.parse(await get(`/jobs/${id}`, reader));
+        for (const rows of [detail.attempts, detail.device_binding.attempts]) {
+          assert.deepEqual(rows.map(row => row.failure_reason), [...codes].reverse());
+        }
+        const summary = await ops();
+        const metrics = await (await fetch(origin + "/metrics", { headers: global })).text();
+        for (const code of codes) {
+          assert.equal(summary.failure_reasons.find(row => row.key === code)?.count, 1, code);
+          assert.ok(metrics.includes(`failure_code="${code}"`), code);
+        }
+      });
+      await t.test("自动准备延期、断流和上下文重试仅按同次证据与直接后继归因", async () => {
+        const before = (await ops()).manual_recovery;
+        const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/application.js");
+        const lifecycle = createSqlJobLifecycleApplication();
+        const id = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${id}, ${projectId}, ${canvasId}, 'test', 'provisioning', ${sql.json({})})`;
+        const scheduled = (reason: string) => ({ reason, retry_scheduled: true });
+        const insert = async (n: number, status: string, outcome: Record<string, string | boolean> = {}, state = outcome) => {
+          await sql`INSERT INTO job_attempts (job_id, attempt_no, status, outcome_json, state_json, finished_at)
+            VALUES (${id}, ${n}, ${status}, ${sql.json(outcome)}, ${sql.json({ outcome: state })}, now())`;
+        };
+        // 前两组由实际生命周期入口生成新执行，后面覆盖缺字段和异常历史。
+        await createAttempt(sql, id);
+        assert.ok(await lifecycle.retryProvisioning(id, "准备延期", {}, {}, "provision_admission_deferred"));
+        assert.ok(await settleAttemptTerminal(sql, id, "succeeded"));
+        await sql`UPDATE jobs SET status='running', started_at=now() WHERE id=${id}`;
+        await createAttempt(sql, id);
+        assert.ok(await lifecycle.retryTruncatedExecution(id, "响应中断", {}, {}));
+        assert.ok(await settleAttemptTerminal(sql, id, "succeeded"));
+        await insert(5, "failed", { reason: " " }, scheduled(" context_window_exceeded "));
+        await insert(6, "succeeded");
+        await insert(7, "failed", { reason: "pi_stream_truncated" });
+        await insert(8, "succeeded");
+        await insert(9, "failed", { reason: "context_window_exceeded", retry_scheduled: "true" });
+        await insert(10, "succeeded");
+        await sql`UPDATE jobs SET status='running', started_at=now() WHERE id=${id}`;
+        await createAttempt(sql, id);
+        assert.ok(await lifecycle.retryContextWindowExceeded(id, "上下文超限", {}, {}));
+        assert.ok(await settleAttemptTerminal(sql, id, "failed", { reason: "exception" }));
+        await insert(13, "succeeded");
+        await insert(14, "failed", scheduled("pi_stream_truncated"));
+        await insert(16, "succeeded");
+        await insert(17, "failed", scheduled("pi_stream_truncated"));
+        await insert(18, "unknown");
+        await insert(19, "failed", { reason: "exception" }, scheduled("pi_stream_truncated"));
+        await insert(20, "succeeded");
+        await insert(21, "failed", scheduled("provision_admission_deferred"));
+        const detail = detailSchema.parse(await get(`/jobs/${id}`));
+        for (const rows of [detail.attempts, detail.device_binding.attempts]) {
+          assert.deepEqual(rows.filter(row => row.recovery).map(row => [row.attempt_no, row.recovery]), [
+            [21, "none"], [19, "unknown"], [17, "auto_retry"], [14, "unknown"], [12, "unknown"], [11, "auto_retry"],
+            [9, "unknown"], [7, "unknown"], [5, "auto_retry"], [3, "auto_retry"], [1, "auto_provision_retry"],
+          ]);
+        }
+        const summary = await ops();
+        assert.equal(before.recovered, 2);
+        assert.deepEqual(summary.manual_recovery, { manual_rerun: 1, recovered: 5, ratio: 0.2 });
+        const metrics = await (await fetch(origin + "/metrics", { headers: global })).text();
+        assert.match(metrics, /failure_code="provision_admission_deferred",recovered="true",recovery="auto_provision_retry"\} 1/);
+        assert.match(metrics, /failure_code="pi_stream_truncated",recovered="true",recovery="auto_retry"\} 1/);
+        assert.match(metrics, /failure_code="context_window_exceeded",recovered="true",recovery="auto_retry"\} 1/);
+        assert.match(metrics, /failure_code="context_window_exceeded",recovered="false",recovery="auto_retry"\} 1/);
+      });
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (endSql) await endSql().catch(() => undefined);

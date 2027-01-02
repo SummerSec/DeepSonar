@@ -49,23 +49,14 @@ export function planAutomaticProvisionRetry(consumedProvisionRetries: number): A
 
 export type { AttemptRecovery };
 
-/**
- * #1473 第二部分：这次失败后来是怎么恢复的。
- *
- * - `auto_provision_retry`：平台按 provision 重试预算自动重试过（该 Attempt 记为 provision_retry）；
- * - `manual_rerun`：后续重跑有明确绑定到本次失败 Attempt 的人工操作证据；
- * - `unknown`：之后还有 Attempt，但既不是 provision 自动重试、也没有按次可绑定的 rerun 证据
- *   （可能是别的自动重排路径）——不猜成人工；
- * - `none`：后面没有 Attempt，没人接手。
- */
+/** 自动重试和人工重跑都只认绑定本次执行与直接后继的记录，不从预算消耗推断恢复方式。 */
 export function describeAttemptRecovery(
-  attempt: { attempt_no?: unknown; outcome_json?: unknown; state_json?: unknown },
+  attempt: { attempt_no?: unknown },
   latestAttemptNo: number,
-  evidence: { manualRerunAfter?: boolean } = {},
+  evidence: { automatic?: "auto_provision_retry" | "auto_retry" | null; manualRerunAfter?: boolean } = {},
 ): AttemptRecovery {
-  if (isConsumedProvisionRetry(attempt)) return "auto_provision_retry";
   const attemptNo = Number(attempt.attempt_no);
   const latest = Number(latestAttemptNo);
   if (!Number.isFinite(attemptNo) || !Number.isFinite(latest) || attemptNo >= latest) return "none";
-  return evidence.manualRerunAfter === true ? "manual_rerun" : "unknown";
+  return evidence.automatic ?? (evidence.manualRerunAfter === true ? "manual_rerun" : "unknown");
 }

@@ -13,13 +13,24 @@ export function attemptFailureFacts(db: typeof sql, scope:
   const { projectId } = scope;
   return db`
     SELECT a.id,
-      CASE WHEN a.outcome_json->>'reason' = ANY(${AttemptFailureCode.options}::text[]) THEN a.outcome_json->>'reason'
+      CASE WHEN outcome.reason = ANY(${AttemptFailureCode.options}::text[]) THEN outcome.reason
            WHEN a.status IN ('timeout', 'orphan') THEN a.status ELSE 'other' END AS failure_code,
-      btrim(a.outcome_json->>'reason') = ${PROVISION_RETRY_REASON}
-        OR btrim(a.state_json #>> '{outcome,reason}') = ${PROVISION_RETRY_REASON} AS automatic,
+      CASE WHEN n.id IS NULL THEN NULL
+           WHEN outcome.reason IN (${PROVISION_RETRY_REASON}, 'provision_admission_deferred') THEN 'auto_provision_retry'
+           WHEN outcome.retry_scheduled = 'true'::jsonb THEN 'auto_retry' END AS automatic,
       n.status AS next_status, m.source_id IS NOT NULL AS manual_rerun_after,
       EXISTS (SELECT 1 FROM job_attempts later WHERE later.job_id=a.job_id AND later.attempt_no>a.attempt_no) AS has_later
     FROM job_attempts a JOIN jobs j ON j.id=a.job_id
+    CROSS JOIN LATERAL (
+      SELECT NULLIF(btrim(a.outcome_json->>'reason', E' \\t\\n\\r'), '') AS primary_reason,
+             NULLIF(btrim(a.state_json #>> '{outcome,reason}', E' \\t\\n\\r'), '') AS state_reason
+    ) reasons
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(primary_reason, state_reason) AS reason,
+             COALESCE(a.outcome_json->'retry_scheduled',
+               CASE WHEN primary_reason IS NULL OR primary_reason=state_reason
+                    THEN a.state_json #> '{outcome,retry_scheduled}' END) AS retry_scheduled
+    ) outcome
     LEFT JOIN job_attempts n ON n.job_id=a.job_id AND n.attempt_no=a.attempt_no::bigint+1
     LEFT JOIN (
       SELECT DISTINCT project_id, resource_id, after_json->>'source_attempt_id' AS source_id,
@@ -50,13 +61,13 @@ export async function loadAttemptFailures(projectId: string | null, window = das
   return sql<AttemptFailureBucket[]>`
     WITH classified AS (
       SELECT failure_code, next_status,
-        CASE WHEN automatic THEN 'auto_provision_retry'
+        CASE WHEN automatic IS NOT NULL THEN automatic
              WHEN manual_rerun_after THEN 'manual_rerun'
              WHEN has_later THEN 'unknown' ELSE 'none' END AS recovery
       FROM (${attemptFailureFacts(sql, { projectId, window })}) facts
     )
     SELECT failure_code, recovery,
-      recovery IN ('manual_rerun','auto_provision_retry') AND next_status IS NOT DISTINCT FROM 'succeeded' AS recovered,
+      recovery IN ('manual_rerun','auto_provision_retry','auto_retry') AND next_status IS NOT DISTINCT FROM 'succeeded' AS recovered,
       count(*)::int AS count
     FROM classified GROUP BY 1, 2, 3`;
 }

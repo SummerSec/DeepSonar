@@ -606,7 +606,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       sql`SELECT id, fingerprint, title, severity, location, verify_status FROM findings WHERE job_id = ${id}`,
       sql`SELECT a.id, attempt_no, status, phase, replay_policy, cancel_requested, cancel_requested_at,
                  snapshot_identity_json, state_json, sandbox_id, session_id, outcome_json, error,
-                 started_at, finished_at, created_at, updated_at, f.failure_code AS failure_reason, f.manual_rerun_after
+                 started_at, finished_at, created_at, updated_at, f.failure_code AS failure_reason, f.automatic, f.manual_rerun_after
             FROM job_attempts a
             LEFT JOIN (${attemptFailureFacts(sql, { jobId: String(job.id), projectId: String(job.project_id) })}) f ON f.id=a.id
             WHERE a.job_id = ${id} ORDER BY attempt_no DESC`,
@@ -672,9 +672,9 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         : undefined,
     );
     const latestAttemptNo = attempts.reduce((max, attempt) => Math.max(max, Number(attempt.attempt_no ?? 0)), 0);
-    const diagnosticAttempts = attempts.map(({ manual_rerun_after, ...attempt }) => Object.assign(attempt, {
+    const diagnosticAttempts = attempts.map(({ automatic, manual_rerun_after, ...attempt }) => Object.assign(attempt, {
       recovery: attempt.failure_reason === null ? null
-        : describeAttemptRecovery(attempt, latestAttemptNo, { manualRerunAfter: manual_rerun_after === true }),
+        : describeAttemptRecovery(attempt, latestAttemptNo, { automatic, manualRerunAfter: manual_rerun_after === true }),
     }));
     const attemptById = new Map(attempts.map((attempt) => [String(attempt.id), attempt]));
     const blockingEffects: Array<Record<string, unknown>> = [];

@@ -504,7 +504,10 @@ test("DashboardPage keyboard activation from KPI jumps into queue tablist and sw
       const failed = makeJob(2, { status: "failed", error: "PRIVATE_JOB_ERROR" });
       const windowSummary = summarizeDashboardMetrics({ overview, ops, jobs: [failed], findings: [], loadedFocusCount: 0 });
       const show = async (manual_recovery: DashboardOps["jobs"]["manual_recovery"]) => {
-        const failure_reasons = [{ key: "PRIVATE_LEGACY_CODE", count: 1 }, { key: "sandbox_start_failed", count: 3 }];
+        const failure_reasons = [
+          { key: "PRIVATE_LEGACY_CODE", count: 1 }, { key: "sandbox_start_failed", count: 3 },
+          { key: "provision_effect_unknown", count: 1 }, { key: "pty_recovery_execution_unauthorized", count: 1 },
+        ];
         await act(async () => root.render(createElement(MemoryRouter, null,
           createElement(DashboardKeySignals, {
             activeTab: "jobs", onSelectTab: () => {}, focusItems: [], jobs: [failed], findings: [], projects: [], recentActivity: [],
@@ -516,8 +519,8 @@ test("DashboardPage keyboard activation from KPI jumps into queue tablist and sw
         const summary = doc.querySelector('[aria-label="人工恢复占比"]');
         assert.ok(summary);
         assert.match(summary.textContent!, /仅计来源明确且下一次执行成功的重试/);
-        assert.match(doc.body.textContent!, /现有记录未确认具体原因.*沙箱启动失败/);
-        assert.doesNotMatch(doc.body.innerHTML, /PRIVATE_|sandbox_start_failed/);
+        assert.match(doc.body.textContent!, /现有记录未确认具体原因.*沙箱启动失败.*沙箱创建结果未确认.*终端续做未获授权/);
+        assert.doesNotMatch(doc.body.innerHTML, /PRIVATE_|sandbox_start_failed|provision_effect_unknown|pty_recovery_execution_unauthorized/);
         return summary.textContent!;
       };
       const empty = await show({ manual_rerun: 0, recovered: 0, ratio: null });
