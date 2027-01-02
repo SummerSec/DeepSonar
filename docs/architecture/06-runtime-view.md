@@ -286,7 +286,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 #### 内部只读原生会话续做（#1181）
 
-Scheduler 的[私有注册入口](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)仅限于 `platform_status_native_summary`，由已认证管理员经既有 `POST /jobs` 显式授权。创建事务从项目准入目录冻结 Pi、Anthropic 模型与可信 base 镜像，同事务保存画布、Job、原始预算与许可。作业只读本项目待处理与运行中计数，关闭工具、MCP、额外技能、设备与外部目标网络，模型请求仅走当前 Attempt 的 Gateway 凭据。
+Scheduler 的[私有注册入口](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)仅限于 `platform_status_native_summary`，由已认证管理员经既有 `POST /jobs` 显式授权。创建事务从项目准入目录冻结 Pi、Anthropic 模型与可信 base 镜像，同事务保存画布、Job、原始预算与许可。未指定模型时，按账号配置顺序跳过冷却项。选定后不再换模型；若没有可用模型，或已选模型在快照冻结前进入冷却，返回 `409 NATIVE_STATUS_SUMMARY_UNAVAILABLE`，不创建画布、Job 或许可。作业只读本项目待处理与运行中计数，关闭工具、MCP、额外技能、设备与外部目标网络，模型请求仅走当前 Attempt 的 Gateway 凭据。
 
 原会话须具备原生完整 assistant 回合和可信传输中断。启动对账与运行期 Reaper 共用有界准入：清理确认后核验旧沙箱销毁、凭据撤销、效果结清、原画布与原许可；只读候选拒绝工作区文件；事务外读取封存会话并校验字节，事务内复核同一封存清单；原内核 Gateway 预算回执须匹配原事件身份与冻结快照。后继领取后同事务消耗一次许可并保留原截止时间与累计预算；分配沙箱、启动 CLI 与 Gateway 接单前均重核权限；再次中断时保留证据并停止。
 

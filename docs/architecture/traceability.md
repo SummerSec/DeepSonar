@@ -10,7 +10,7 @@
 
 [FR-JOB-014](01-system-specification.md#fr-job-014-重试创建新-attempt) 的内部只读正向回归见[恢复入口](../../apps/scheduler/src/job-rerun.integration.test.ts)。它验证重启后续做一次、复用断点、保留期限和累计预算。
 
-FR-JOB-005 与 FR-JOB-014 的原生只读续做见[管理创建入口](../../apps/scheduler/src/domains/job-control/create-native-status-summary.ts)、[执行授权](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)和[Management HTTP 至 Dispatcher 端到端验收](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)。GitHub Actions 最终候选待核对。
+FR-JOB-005 与 FR-JOB-014 的原生只读续做见[管理创建入口](../../apps/scheduler/src/domains/job-control/create-native-status-summary.ts)、[执行授权](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)和[Management HTTP 至 Dispatcher 端到端验收](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)。`pnpm ci:integration:role-config` 的[原生摘要创建回归](../../apps/scheduler/src/credential-first-757.integration.test.ts)覆盖 #2199 的冷却选模、冻结前复查、项目隔离与存储失败回滚。GitHub Actions 最终候选待核对。
 
 | 需求 ID | 架构视图 | ADR | 代码入口 | 测试或人工验收 |
 |---|---|---|---|---|
