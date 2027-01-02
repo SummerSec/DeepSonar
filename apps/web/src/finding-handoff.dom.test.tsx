@@ -5,6 +5,7 @@ import { JSDOM } from "jsdom";
 import { MemoryRouter } from "react-router-dom";
 import { api, type FindingDetail } from "./api";
 import { ConfirmDialogProvider } from "./components/ConfirmDialog";
+import { AuthProvider } from "./auth";
 import { FindingDetailPanel } from "./FindingDetailPanel";
 import { formatFindingHandoffSummary } from "./finding-handoff";
 
@@ -78,7 +79,8 @@ function buildFindingDetail(id: string): FindingDetail {
   };
 }
 
-test("#1775 FindingDetailPanel 一键复制交接摘要、保留原复制 ID，且剪贴板失败时展开同文本手动复制区", async () => {
+test("#1775 FindingDetailPanel 一键复制交接摘要、保留原复制 ID，且剪贴板失败时展开同文本手动复制区", async (t) => {
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
   const dom = new JSDOM("<!doctype html><div id='root'></div>", {
     url: "http://127.0.0.1:5173/projects/proj-handoff/findings?finding=151fc2c7-5823-44d0-bb8b-3e2d059aa4ac&token=ephemeral-auth",
   });
@@ -145,7 +147,7 @@ test("#1775 FindingDetailPanel 一键复制交接摘要、保留原复制 ID，�
     root.render(
       <MemoryRouter>
         <ConfirmDialogProvider>
-          <FindingDetailPanel findingId={id} onClose={() => {}} />
+          <AuthProvider><FindingDetailPanel findingId={id} onClose={() => {}} /></AuthProvider>
         </ConfirmDialogProvider>
       </MemoryRouter>,
     );

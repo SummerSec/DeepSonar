@@ -40,6 +40,8 @@ interface AuthContextValue {
   loading: boolean;
   status: AuthStatus | null;
   statusError: unknown | null;
+  /** 仅在当前身份的权限由服务端确认后提供，登录响应本身不包含权限。 */
+  permissionRevision: number | null;
   me: AuthMe | null;
   user: PublicUser | null;
   token: string;
@@ -59,6 +61,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus | null>(null);
   const [statusError, setStatusError] = useState<unknown | null>(null);
   const [me, setMe] = useState<AuthMe | null>(null);
+  const [verified, setVerified] = useState<{ generation: number; revision: number } | null>(null);
   const [token, setTokenState] = useState(getLocalToken());
 
   const statusRef = useRef<AuthStatus | null>(null);
@@ -92,6 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           user: null,
         };
         meRef.current = devMe;
+        setVerified({ generation: getAuthGeneration(), revision: refreshId });
         setMe(devMe);
         return;
       }
@@ -124,6 +128,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return;
         }
         meRef.current = m;
+        setVerified({ generation: snapshot.generation, revision: refreshId });
         setMe(m);
         setTokenState(getLocalToken());
       } catch (error) {
@@ -143,6 +148,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return;
         }
         // 超时、网络故障或 5xx 等非 401 异常绝不清除当前已登录会话或本地凭据。
+        setVerified(null);
         setStatusError(error);
         if (!meRef.current?.authenticated) {
           statusRef.current = null;
@@ -152,6 +158,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       if (refreshId !== refreshSeqRef.current || snapshotBeforeStatus.generation !== getAuthGeneration()) return;
       // /auth/status 故障绝不清除当前已登录会话；未登录初始化失败保持错误重试态。
+      setVerified(null);
       setStatusError(error);
       if (!meRef.current?.authenticated) {
         statusRef.current = null;
@@ -267,6 +274,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loading,
       status,
       statusError,
+      permissionRevision: verified?.generation === getAuthGeneration() ? verified.revision : null,
       me,
       user: me?.user ?? null,
       token,
@@ -276,7 +284,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       logout,
       setToken,
     }),
-    [loading, status, statusError, me, token, refresh, login, bootstrap, logout, setToken],
+    [loading, status, statusError, verified, me, token, refresh, login, bootstrap, logout, setToken],
   );
 
   return <AuthCtx.Provider value={value}>{children}</AuthCtx.Provider>;

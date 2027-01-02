@@ -3,7 +3,8 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { act, Profiler } from "react";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router-dom";
-import { api, type FindingDetail, type FindingSummary, type PageEnvelope, type ProjectFindingsSummary } from "./api";
+import { api, type AuthMe, type FindingDetail, type FindingSummary, type PageEnvelope, type ProjectFindingsSummary } from "./api";
+import { AuthProvider, useAuth } from "./auth";
 import { FindingDetailPanel } from "./FindingDetailPanel";
 import { FindingLocation } from "./FindingLocation";
 import { FindingDispositionEditor } from "./FindingDispositionEditor";
@@ -43,11 +44,13 @@ async function setup() {
   const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1" });
   const globals = globalThis as unknown as Record<string, unknown>;
   const replacements: Record<string, unknown> = {
-    window: dom.window, navigator: dom.window.navigator, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
+    window: dom.window, localStorage: dom.window.localStorage, navigator: dom.window.navigator, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
     Element: dom.window.Element, Node: dom.window.Node, getComputedStyle: dom.window.getComputedStyle.bind(dom.window), IS_REACT_ACT_ENVIRONMENT: true,
   };
   const previous = new Map(Object.keys(replacements).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(replacements)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  const originalStatus = api.authStatus;
+  api.authStatus = async () => ({ auth_required: false, has_users: true, bootstrap_available: false, default_admin_credentials_active: false, session_ttl_days: 1 });
   const originalPage = api.findingsPage;
   const originalSummary = api.projectFindingsSummary;
   const requests: Array<{ options: Parameters<typeof api.findingsPage>[0]; pending: ReturnType<typeof deferred<PageEnvelope<FindingSummary>>> }> = [];
@@ -70,6 +73,7 @@ async function setup() {
     root, container, requests, onRender, renders: () => renders,
     async cleanup() {
       await act(async () => root.unmount());
+      api.authStatus = originalStatus;
       api.findingsPage = originalPage;
       api.projectFindingsSummary = originalSummary;
       dom.window.close();
@@ -86,9 +90,9 @@ test("finding drawer announces copy success and denial in the pre-mounted status
   const originalFinding = api.finding;
   api.finding = () => deferred<FindingDetail>().promise;
   try {
-    await act(async () => env.root.render(<MemoryRouter><ConfirmDialogProvider>
+    await act(async () => env.root.render(<MemoryRouter><AuthProvider><ConfirmDialogProvider>
       <FindingDetailPanel findingId="151fc2c7-5823-44d0-bb8b-3e2d059aa4ac" onClose={() => {}} />
-    </ConfirmDialogProvider></MemoryRouter>));
+    </ConfirmDialogProvider></AuthProvider></MemoryRouter>));
     const status = document.querySelector('header [role="status"]');
     const button = document.querySelector<HTMLButtonElement>('button[aria-label="复制完整 Finding ID"]');
     assert.ok(status && button);
@@ -348,7 +352,7 @@ function dispositionDetail(id: string, saved: boolean): FindingDetail {
       evidence: { review: [], test: [] }, rounds: [], intents: [], hubs: [],
       flow: { nodes: [], edges: [] }, gaps: [], node_ids: [], edge_ids: [],
     },
-    disposition_history: saved ? [{ disposition: "duplicate", by: "经办人", at: null, note: null, evidence: [] }] : [],
+    disposition_history: saved ? [{ disposition: "duplicate", duplicate_of: "original-b", by: "经办人", at: null, note: null, evidence: [] }] : [],
     derived_from_findings: [{ ...target, canvas_id: null, disposition: "duplicate" }],
   };
 }
@@ -358,6 +362,81 @@ function dispositionButton(label: string) {
   assert.ok(found, label);
   return found;
 }
+
+test("#2102 真实登录区分权限核实、授权和拒绝，切号或切换记录不能沿用旧内容", async (t) => {
+  const env = await setup();
+  const status = await api.authStatus();
+  api.authStatus = async () => ({ ...status, auth_required: true });
+  const user = { id: "user-a", username: "合成操作员", display_name: "经办人", role: "operator" as const,
+    status: "active" as const, last_login_at: null, created_at: "2026-01-01T00:00:00Z" };
+  t.mock.method(api, "login", async () => ({ user, token: crypto.randomUUID(), expires_at: "2027-02-01T00:00:00Z" }));
+  const operator: AuthMe = { auth_required: true, authenticated: true, user,
+    actor: { type: "user", name: user.username, role: user.role, scopes: ["findings:read", "findings:write"] } };
+  const viewer: AuthMe = { ...operator, user: null,
+    actor: { type: "api_token", name: "合成只读", role: null, scopes: ["findings:read"] } };
+  let me = deferred<AuthMe>();
+  t.mock.method(api, "authMe", () => me.promise);
+  const reads: string[] = [];
+  const late = deferred<FindingDetail>();
+  t.mock.method(api, "finding", async (id: string) => {
+    reads.push(id);
+    if (id === "被拒记录" && reads.filter(value => value === id).length === 1) throw Object.assign(new Error(), { status: 403 });
+    if (id === "延迟记录") return late.promise;
+    return dispositionDetail(id, false);
+  });
+  let session!: ReturnType<typeof useAuth>;
+  function Probe({ id }: { id: string }) {
+    session = useAuth();
+    return session.me?.authenticated ? <FindingDetailPanel findingId={id} onClose={() => {}} /> : null;
+  }
+  const render = (id: string) => act(async () => env.root.render(<MemoryRouter><AuthProvider><ConfirmDialogProvider>
+    <Probe id={id} />
+  </ConfirmDialogProvider></AuthProvider></MemoryRouter>));
+  const text = () => document.body.textContent ?? "";
+  try {
+    await render("私有记录");
+    await act(async () => session.login(user.username, crypto.randomUUID()));
+    assert.match(text(), /正在确认查看权限/);
+    assert.doesNotMatch(text(), /无权|私有记录/);
+    assert.equal(reads.length, 0);
+    await act(async () => me.reject(Object.assign(new Error("保密内容"), { status: 503 })));
+    assert.match(text(), /暂时无法确认查看权限/);
+    assert.doesNotMatch(text(), /无权|保密内容|私有记录/);
+    me = deferred<AuthMe>();
+    await act(async () => dispositionButton("重新确认").click());
+    await act(async () => me.resolve(operator));
+    assert.match(text(), /私有记录/);
+    assert.ok(dispositionButton("重复（已提交）"));
+    await render("被拒记录");
+    assert.match(text(), /无权查看此记录/);
+    await render("其他记录");
+    await render("被拒记录");
+    assert.match(text(), /被拒记录/);
+    assert.doesNotMatch(text(), /无权/);
+    await render("延迟记录");
+    me = deferred<AuthMe>();
+    await act(async () => session.setToken(crypto.randomUUID()));
+    assert.match(text(), /正在确认查看权限/);
+    await render("只读记录");
+    await act(async () => me.resolve(viewer));
+    await act(async () => late.resolve(dispositionDetail("延迟记录", true)));
+    assert.match(text(), /只读记录/);
+    assert.match(document.querySelector('aside aside')?.textContent ?? "", /待处置/);
+    assert.doesNotMatch(text(), /延迟记录|经办人/);
+    assert.equal(document.querySelector('textarea[placeholder^="状态备注"]'), null);
+    me = deferred<AuthMe>();
+    me.resolve({ ...viewer, actor: { ...viewer.actor!, scopes: [] } });
+    await act(async () => session.refresh());
+    assert.match(text(), /无权查看此记录/);
+    assert.doesNotMatch(text(), /只读记录|同一问题/);
+    me = deferred<AuthMe>();
+    me.resolve(operator);
+    await act(async () => session.refresh());
+    assert.ok(dispositionButton("重复（已提交）"));
+  } finally {
+    await env.cleanup();
+  }
+});
 
 for (const deniedAt of ["详情", "关联记录"]) {
   test(`#2102 保存后刷新失败只重读，${deniedAt}拒绝读取时清除详情和草稿`, async () => {
@@ -389,9 +468,9 @@ for (const deniedAt of ["详情", "关联记录"]) {
     const click = (label: string) => act(async () => dispositionButton(label).click());
     const text = () => document.body.textContent ?? "";
     try {
-      await act(async () => env.root.render(<MemoryRouter><ConfirmDialogProvider>
+      await act(async () => env.root.render(<MemoryRouter><AuthProvider><ConfirmDialogProvider>
         <FindingDetailPanel findingId="source" onClose={() => {}} />
-      </ConfirmDialogProvider></MemoryRouter>));
+      </ConfirmDialogProvider></AuthProvider></MemoryRouter>));
       assert.match(text(), /暂时无法读取详情/);
       assert.doesNotMatch(text(), /加载中|私有错误信息|无权/);
       await click("重新读取");
@@ -444,7 +523,7 @@ test("人工标记重复只提交选中的同项目记录，失败保留选择�
   api.findingDuplicates = async id => {
     assert.equal(id, "source");
     if (++loads === 1) throw new Error("加载失败");
-    if (loads === 3) return { items: [] };
+    if (loads === 3) return { items: [target] };
     return { items: [target, finding(id), { ...target, id: "foreign", project_id: "project-b" }] };
   };
   api.finding = async id => {
@@ -453,15 +532,16 @@ test("人工标记重复只提交选中的同项目记录，失败保留选择�
   };
   api.setFindingDisposition = async (id, body) => {
     writes.push(body);
-    if (writes.length === 1) throw new Error("duplicate_of 不存在");
+    if (writes.length === 1) throw new ApiRequestError({ method: "PATCH", path: "/findings/source/disposition", status: 400,
+      errorCode: "DUPLICATE_TARGET_NOT_FOUND", serverMessage: "不能展示的内部响应" });
     return { ...finding(id), ...body };
   };
   const button = dispositionButton;
   const click = (element: HTMLElement) => act(async () => element.click());
   try {
-    await act(async () => env.root.render(<MemoryRouter><ConfirmDialogProvider>
+    await act(async () => env.root.render(<MemoryRouter><AuthProvider><ConfirmDialogProvider>
       <FindingDetailPanel findingId="source" onClose={() => {}} />
-    </ConfirmDialogProvider></MemoryRouter>));
+    </ConfirmDialogProvider></AuthProvider></MemoryRouter>));
     assert.equal(loads, 0);
     const trigger = button("重复（已提交）");
     await click(trigger);
@@ -479,7 +559,8 @@ test("人工标记重复只提交选中的同项目记录，失败保留选择�
     assert.equal(writes.length, 0);
     await click(button("确认标记重复"));
     assert.equal(reads, 1);
-    assert.match(document.body.textContent ?? "", /未能保存重复标记/);
+    assert.match(document.body.textContent ?? "", /原记录不可用，请重新选择/);
+    assert.doesNotMatch(document.body.textContent ?? "", /不能展示的内部响应|DUPLICATE_TARGET/);
     assert.match(select.textContent ?? "", /原始记录/);
     await click(button("确认标记重复"));
     assert.equal(reads, 2);
@@ -490,16 +571,71 @@ test("人工标记重复只提交选中的同项目记录，失败保留选择�
     for (const selector of ["header", '[aria-label="人工处置审计时间轴"]', '[aria-label="组合来源发现"]']) {
       assert.match(document.querySelector(selector)?.textContent ?? "", /重复（已提交）/, selector);
     }
-    assert.doesNotMatch(document.body.textContent ?? "", /duplicate|未能保存重复标记/);
+    assert.ok(document.querySelector('[aria-label="人工处置审计时间轴"] a[href$="finding=original-b"]'));
+    assert.doesNotMatch(document.body.textContent ?? "", /duplicate|原记录不可用/);
     await click(trigger);
-    assert.match(document.body.textContent ?? "", /当前项目没有相似记录/);
-    assert.equal(document.querySelector('[aria-label="关联原记录"]'), null);
+    assert.match(document.querySelector('[aria-label="关联原记录"]')?.textContent ?? "", /原始记录/);
+    assert.equal(button("确认标记重复").disabled, false);
     await click(button("取消"));
     assert.ok(document.activeElement === trigger, "取消后焦点回到重复按钮");
     await click(button("待处置"));
     assert.deepEqual(writes[2], { disposition: "open", note: "同一问题" });
   } finally {
     Object.assign(api, original);
+    await env.cleanup();
+  }
+});
+
+test("#2102 推荐为空仍可跨页选同项目记录，空目标与保存中禁用确认", async (t) => {
+  const env = await setup();
+  t.mock.method(api, "finding", async (id: string) => dispositionDetail(id, false));
+  t.mock.method(api, "findingDuplicates", async () => ({ items: [] }));
+  const pending = deferred<FindingSummary>();
+  const save = t.mock.method(api, "setFindingDisposition", () => pending.promise);
+  const click = (label: string) => act(async () => dispositionButton(label).click());
+  try {
+    await act(async () => env.root.render(<MemoryRouter><AuthProvider><ConfirmDialogProvider>
+      <FindingDetailPanel findingId="source" onClose={() => {}} />
+    </ConfirmDialogProvider></AuthProvider></MemoryRouter>));
+    await click("重复（已提交）");
+    assert.ok(dispositionButton("确认标记重复").disabled);
+    const input = document.querySelector<HTMLInputElement>('[aria-label="在项目中查找原记录"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, "不同标题");
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("查找");
+    assert.equal(env.requests[0].options?.project_id, "project-a");
+    assert.equal(env.requests[0].options?.attention_scope, "all");
+    assert.equal(env.requests[0].options?.q, "不同标题");
+    await act(async () => env.requests[0].pending.resolve(page("source", "next")));
+    assert.ok(dispositionButton("确认标记重复").disabled);
+    await click("下一页");
+    assert.equal(env.requests[1].options?.after, "next");
+    const result = page("不同标题");
+    result.items.push({ ...finding("不应出现"), project_id: "project-b" });
+    await act(async () => env.requests[1].pending.resolve(result));
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关联原记录"]')!.click());
+    const options = document.querySelectorAll<HTMLButtonElement>('[role="option"]');
+    assert.equal(options.length, 1);
+    assert.match(options[0].textContent ?? "", /不同标题/);
+    await act(async () => options[0].click());
+    dispositionButton("确认标记重复").focus();
+    await click("确认标记重复");
+    assert.ok(dispositionButton("正在保存…").disabled);
+    assert.equal(save.mock.callCount(), 1);
+    assert.deepEqual(save.mock.calls[0].arguments, ["source", { disposition: "duplicate", duplicate_of: "不同标题", note: "同一问题" }]);
+    await act(async () => pending.reject(new ApiRequestError({ status: 400, errorCode: "DUPLICATE_TARGET_SELF", method: "PATCH", path: "/findings/source/disposition" })));
+    assert.match(document.body.textContent ?? "", /不能关联自身/);
+    assert.equal(document.activeElement?.textContent, "确认标记重复");
+    await click("取消");
+    for (const [status, errorCode, message] of [[400, "EVIDENCE_REF_NOT_FOUND", "关联证据不可用"], [409, null, "处置状态有冲突"], [503, null, "服务暂时不可用"]] as const) {
+      save.mock.mockImplementation(async () => { throw new ApiRequestError({ status, errorCode, method: "PATCH", path: "/findings/source/disposition", serverMessage: "禁止回显" }); });
+      await click("接受");
+      assert.ok(document.body.textContent?.includes(message));
+      assert.doesNotMatch(document.body.textContent ?? "", /禁止回显/);
+    }
+  } finally {
     await env.cleanup();
   }
 });
@@ -596,9 +732,9 @@ test("Finding detail keeps one candidate entry and its state across conditional 
   };
   // Use the actual drawer composition: isolated candidate tests cannot catch sibling key collisions.
   async function render(id: string) {
-    await act(async () => env.root.render(<MemoryRouter><ConfirmDialogProvider>
+    await act(async () => env.root.render(<MemoryRouter><AuthProvider><ConfirmDialogProvider>
       <FindingDetailPanel findingId={id} onClose={() => {}} />
-    </ConfirmDialogProvider></MemoryRouter>));
+    </ConfirmDialogProvider></AuthProvider></MemoryRouter>));
   }
   async function click(label: string) {
     const button = Array.from(document.querySelectorAll("button")).find(item => item.textContent === label);

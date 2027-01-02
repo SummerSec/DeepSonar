@@ -1562,6 +1562,7 @@ export interface DispositionEvidenceTarget {
 /** #1264：逐次人工处置与那一次追加的证据目标（来自 finding.disposition 审计记录） */
 export interface DispositionHistoryEntry {
   disposition: FindingDisposition | string;
+  duplicate_of?: string | null;
   by: string | null;
   at: string | null;
   note: string | null;
@@ -3270,11 +3271,12 @@ export const api = {
   findingsPage: (opts?: FindingQueryFilters & {
     after?: string | null;
     limit?: number;
-  }) => get<PageEnvelope<FindingSummary>>(
+  }, signal?: AbortSignal) => get<PageEnvelope<FindingSummary>>(
       `/findings${qs({
         ...opts,
         limit: opts?.limit ? String(opts.limit) : undefined,
       })}`,
+      signal,
     ),
   findings: async (opts?: {
     project_id?: string;

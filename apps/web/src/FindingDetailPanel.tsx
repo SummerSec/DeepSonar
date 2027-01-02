@@ -26,7 +26,8 @@ import { FindingHandoffCopy, FindingHandoffFallback, type HandoffFallbackState }
 import { FindingLexicalSearch } from "./FindingLexicalSearch";
 import { SearchableSelect } from "./SearchableSelect";
 import { SeverityBadge, StatusBadge, formatTime } from "./ui";
-import { useOptionalAuth } from "./auth";
+import { useAuth } from "./auth";
+import { ApiRequestError } from "./login-error";
 import { canAccessAnyScope } from "./permissions";
 import { FindingDispositionHistory } from "./FindingDispositionHistory";
 import { FindingVulnologyPanel } from "./FindingVulnologyPanel";
@@ -75,23 +76,45 @@ function SidebarField({ label, children }: { label: string; children: ReactNode 
 }
 
 export function FindingDetailPanel({ findingId, onClose }: { findingId: string; onClose: () => void }) {
-  const auth = useOptionalAuth();
-  const [denied, setDenied] = useState<{ id: string; saved: boolean } | null>(null);
-  const onReadDenied = useCallback((saved = false) => setDenied({ id: findingId, saved }), [findingId]);
-  const canRead = !auth || canAccessAnyScope(auth.me, ["findings:read"]);
+  const { me, permissionRevision, loading, statusError, refresh } = useAuth();
+  const scope = useMemo(() => ({ findingId, permissionRevision }), [findingId, permissionRevision]);
+  const [denied, setDenied] = useState<{ scope: typeof scope; saved: boolean } | null>(null);
+  const onReadDenied = useCallback((saved = false) => setDenied({ scope, saved }), [scope]);
+  const checking = loading || (permissionRevision === null && me?.authenticated);
+  const forbidden = isAccessDeniedError(statusError) || denied?.scope === scope || (!checking && !canAccessAnyScope(me, ["findings:read"]));
+  const unavailable = Boolean(statusError) && !isAccessDeniedError(statusError);
   // 撤权时卸载整段详情，连同备注、交接摘要和关联选择器一起清除。
   const drawer = (
     <MotionDrawerShell aria-label="Finding 详情" maxWidthClass="max-w-[1040px]" onClose={onClose}>
-      {!canRead || denied?.id === findingId ? (
-        <div className="flex items-center justify-between gap-3 p-5">
-          <p role="alert">{denied?.id === findingId && denied.saved ? "处置已保存，当前无权查看此记录" : "当前无权查看此记录"}</p>
+      {checking || forbidden || unavailable ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 p-5">
+          {unavailable ? <p role="alert">暂时无法确认查看权限 <button type="button" className="underline" onClick={() => void refresh()}>重新确认</button></p>
+            : forbidden ? <p role="alert">{denied?.scope === scope && denied.saved ? "处置已保存，当前无权查看此记录" : "当前无权查看此记录"}</p>
+            : <p role="status">正在确认查看权限…</p>}
           <button type="button" autoFocus className="secondary-button" onClick={onClose}>关闭</button>
         </div>
-      ) : <FindingDetailContent findingId={findingId} onClose={onClose} onReadDenied={onReadDenied}
-        canDispose={!auth || canAccessAnyScope(auth.me, ["findings:write"])} />}
+      ) : <FindingDetailContent key={permissionRevision} findingId={findingId} onClose={onClose} onReadDenied={onReadDenied}
+        canDispose={canAccessAnyScope(me, ["findings:write"])} />}
     </MotionDrawerShell>
   );
   return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
+}
+
+function dispositionError(error: unknown): string {
+  if (isAccessDeniedError(error)) return "当前无权修改处置";
+  if (!(error instanceof ApiRequestError)) return "保存结果未确认，请重新读取详情";
+  switch (error.errorCode) {
+    case "DUPLICATE_TARGET_NOT_FOUND": return "原记录不可用，请重新选择";
+    case "DUPLICATE_TARGET_SELF": return "不能关联自身，请选择其他记录";
+    case "DUPLICATE_TARGET_REQUIRED": return "请选择要关联的原记录";
+    case "DUPLICATE_TARGET_NOT_ALLOWED": return "仅标记重复时可关联原记录";
+    case "EVIDENCE_REF_NOT_FOUND": return "关联证据不可用，请检查证据引用";
+  }
+  if (error.status === 404) return "记录不存在，请刷新列表";
+  if (error.status === 409) return "处置状态有冲突，请重新读取详情";
+  if (error.status === 429) return "操作过于频繁，请稍后重试";
+  if (error.status >= 500) return "服务暂时不可用，请稍后核对保存结果";
+  return "未能保存处置，请检查输入后重试";
 }
 
 type ReadReason = "read" | "saved" | "checkAccess";
@@ -154,6 +177,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: 
   useEffect(() => {
     const controller = new AbortController();
     detailSignal.current = controller.signal;
+    if (document.activeElement === document.body) titleRef.current?.focus({ preventScroll: true });
     setDetail(null);
     setBusy(false);
     setNote("");
@@ -215,10 +239,9 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: 
       return null;
     } catch (e) {
       if (signal.aborted) return null;
-      const denied = isAccessDeniedError(e);
       // 写权限与读权限独立，核实读取权限时不能覆盖未保存的备注。
-      if (denied) await reload("checkAccess");
-      const message = denied ? "当前无权修改处置" : change.disposition === "duplicate" ? "未能保存重复标记" : "未能保存处置";
+      if (isAccessDeniedError(e)) await reload("checkAccess");
+      const message = dispositionError(e);
       if (change.disposition !== "duplicate") setError(message);
       return message;
     } finally {
@@ -770,8 +793,9 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: 
               {/* ── Sidebar: like GH issue meta ── */}
               <aside className="min-w-0 px-5 py-5 sm:px-6 lg:px-4">
                 <SidebarField label="状态">
-                  {canDispose && <FindingDispositionEditor key={f.id} finding={f}
-                    busy={busy} note={note} onNoteChange={setNote} onChange={setDisposition} onReadDenied={onReadDenied} />}
+                  {canDispose ? <FindingDispositionEditor key={f.id} finding={f}
+                    busy={busy} note={note} onNoteChange={setNote} onChange={setDisposition} onReadDenied={onReadDenied} />
+                    : <StatusBadge status={f.disposition ?? "open"} />}
                   {/* #1264：只有 confirmed_vuln 才是「人工确认」，其余处置只是最近一次人工处置；
                       技术验证照旧由 Verify 记录，两者不互相改写。 */}
                   {f.disposition_by && (

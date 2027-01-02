@@ -366,13 +366,15 @@ test("TaskGroupChat 切换 canvasId 立即中止旧请求且旧响应绝不回�
   }
 });
 
-test("FindingDetailPanel 报告轮询单飞、瞬时失败保留旧视图且终态自动停轮", async () => {
+test("FindingDetailPanel 报告轮询单飞、瞬时失败保留旧视图且终态自动停轮", async (t) => {
   const env = installDom();
   const timers = installTimerRecorder(5_000);
   const { createRoot } = await import("react-dom/client");
   const { MemoryRouter } = await import("react-router-dom");
   const { ConfirmDialogProvider } = await import("./components/ConfirmDialog");
   const { FindingDetailPanel } = await import("./FindingDetailPanel");
+  const { AuthProvider } = await import("./auth");
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
   const origFinding = api.finding;
   const origReports = api.findingReports;
   const origSharedAssets = api.findingSharedAssets;
@@ -411,7 +413,8 @@ test("FindingDetailPanel 报告轮询单飞、瞬时失败保留旧视图且终�
   const root = createRoot(container);
   try {
     await act(async () => {
-      root.render(createElement(MemoryRouter, null, createElement(ConfirmDialogProvider, null, createElement(FindingDetailPanel, { findingId: "f-1", onClose() {} }))));
+      root.render(createElement(MemoryRouter, null, createElement(AuthProvider, null,
+        createElement(ConfirmDialogProvider, null, createElement(FindingDetailPanel, { findingId: "f-1", onClose() {} })))));
     });
     await flush();
     assert.equal(reportCalls.length, 1);
