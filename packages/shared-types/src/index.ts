@@ -299,6 +299,18 @@ export const JobStatus = z.enum([
 ]);
 export type JobStatus = z.infer<typeof JobStatus>;
 
+/** 调度器效果账本与 Web 展示共用的外部操作种类。 */
+export const EFFECT_KINDS = [
+  "provision",
+  "agent_run",
+  "agent_resume",
+  "sandbox_destroy",
+  "canvas_delivery",
+  "gateway_model_request",
+  "shared_asset_deliver",
+] as const;
+export type EffectKind = (typeof EFFECT_KINDS)[number];
+
 /** Job 类型是数据库角色名或调度器系统类型，不在共享类型中维护第二份角色枚举。 */
 export const JobType = z.string().min(1);
 export type JobType = z.infer<typeof JobType>;

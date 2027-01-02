@@ -44,6 +44,7 @@ test(
         { countUnsettledEffects, runEffectReconcile },
         {
           drainBlockingEffectConditionSql,
+          isActiveInflightEffect,
           projectionBlockingEffectConditionSql,
           projectionBlockingEffectForOwnerConditionSql,
         },
@@ -66,6 +67,7 @@ test(
       await migrate();
 
       const app = Fastify({ logger: false });
+      app.addHook("onRequest", (await import("../../auth.js")).authHook);
       routesModule.registerJobControlRoutes(app);
       await app.ready();
       closeApp = () => app.close();
@@ -202,6 +204,88 @@ test(
         const diagProvision = await readRecoveryDiagnostics(sql, runningJob);
         assert.equal(diagProvision?.unresolved_effects.length, 1);
         assert.equal(diagProvision?.unresolved_effects[0]?.effect_kind, "provision");
+
+        await sql`UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE id=${runningJob}`;
+        const expired = await app.inject({ method: "GET", url: `/jobs/${runningJob}` });
+        assert.equal(expired.json().effect_reconciliation.blocking_effects.length, 3, "运行租约过期不得再视为正常在途");
+        assert.equal((await readRecoveryDiagnostics(sql, runningJob))?.unresolved_effects.length, 3);
+      });
+
+      await t.test("#2100 准备阶段仅从详情和诊断排除正常在途效果，排空和收口仍阻塞", async () => {
+        await resetEffects();
+        const job = await seedJob("provisioning");
+        const attempt = String((await createAttempt(sql, job)).id);
+        const kinds = ["provision", "shared_asset_deliver"];
+        await sql`UPDATE jobs SET claimed_at=now(), started_at=NULL, lease_expires_at=NULL,
+          agent_snapshot_json=${sql.json({ runtime_knobs: { provision_timeout_sec: 60 } })} WHERE id=${job}`;
+        await sql`UPDATE job_attempts SET phase='provision.effect_pending' WHERE id=${attempt}`;
+        for (const kind of kinds) {
+          await sql`INSERT INTO job_attempt_effects(attempt_id, job_id, effect_id, effect_kind, status, effect_started_at)
+            VALUES(${attempt}, ${job}, ${kind}, ${kind}, 'effect_pending', now())`;
+          assert.equal(isActiveInflightEffect({ jobStatus: "provisioning", attemptStatus: "active",
+            attemptCancelRequested: false, effectStatus: "effect_pending", effectKind: kind,
+            effectAttemptId: attempt, attemptId: attempt }), false);
+        }
+        const blocked = await sql`SELECT e.effect_kind, ${drainBlockingEffectConditionSql(sql)} AS drain,
+            ${projectionBlockingEffectConditionSql(sql)} AS closeout
+          FROM job_attempt_effects e JOIN jobs j ON j.id=e.job_id JOIN job_attempts a ON a.id=e.attempt_id
+          LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id WHERE e.job_id=${job}`;
+        assert.equal(blocked.length, 2);
+        assert.ok(blocked.every(row => row.drain === true && row.closeout === true));
+
+        const check = async (expected: string[], reason: string) => {
+          const detail = await app.inject({ method: "GET", url: `/jobs/${job}` });
+          const recovery = await app.inject({ method: "GET", url: `/jobs/${job}/recovery-diagnostics` });
+          assert.equal(detail.statusCode, 200, reason);
+          assert.equal(recovery.statusCode, 200, reason);
+          const body = detail.json();
+          const diag = recovery.json();
+          const effectKinds = (rows: { effect_kind: string }[]) => rows.map(row => row.effect_kind).sort();
+          assert.ok(body.effects.length >= 2, "不得过滤原始账本");
+          assert.ok(!("visible_unsettled" in body.effects[0]), "仅在内部使用展示谓词");
+          assert.deepEqual(effectKinds(body.effect_reconciliation.blocking_effects), expected, reason);
+          assert.deepEqual(effectKinds(diag.unresolved_effects), expected, reason);
+          assert.equal(diag.classification.signals.unresolved_effect_count, expected.length, reason);
+          assert.deepEqual(diag.classification.signals.unresolved_effect_kinds, expected, reason);
+          assert.equal(diag.next_actions.filter((row: { action: string }) => row.action === "settle_effect").length, expected.length, reason);
+        };
+        await check([], "领取后、运行租约签发前");
+        await sql`UPDATE jobs SET lease_expires_at=now()+interval '1 minute' WHERE id=${job}`;
+        await check([], "租约有效");
+        await sql`UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE id=${job}`;
+        await check(kinds, "过期租约");
+        await sql`UPDATE jobs SET lease_expires_at=NULL, claimed_at=now()-interval '80 seconds' WHERE id=${job}`;
+        await check(kinds, "超过冻结准备时限");
+        await sql`UPDATE job_attempts SET state_json=${sql.json({ provision_copy_active_at: new Date().toISOString() })} WHERE id=${attempt}`;
+        await check([], "宿主仍在拷贝");
+        await sql`UPDATE jobs SET claimed_at=now()-interval '130 seconds' WHERE id=${job}`;
+        await check(kinds, "拷贝也不得超过硬上限");
+        await sql`UPDATE jobs SET claimed_at=now(), error='准备失败' WHERE id=${job}`;
+        await check(kinds, "准备故障");
+        await sql`UPDATE jobs SET error=NULL, execution_deadline_at=now()-interval '1 second' WHERE id=${job}`;
+        await check(kinds, "执行截止时间已过");
+        await sql`UPDATE jobs SET execution_deadline_at=NULL WHERE id=${job}`;
+        await sql`UPDATE job_attempt_effects SET error='投递失败' WHERE effect_kind='shared_asset_deliver'`;
+        await check(["shared_asset_deliver"], "投递故障");
+        await sql`UPDATE job_attempt_effects SET error=NULL WHERE job_id=${job}`;
+        await sql`UPDATE job_attempts SET phase='terminal' WHERE id=${attempt}`;
+        await check(kinds, "终态阶段残留");
+        await sql`UPDATE job_attempts SET phase='preparing', cancel_requested=true, cancel_requested_at=now() WHERE id=${attempt}`;
+        await check(kinds, "已请求取消");
+        await sql`UPDATE job_attempts SET cancel_requested=false, cancel_requested_at=NULL, status='interrupted' WHERE id=${attempt}`;
+        await check(kinds, "失联的旧执行");
+        await sql`UPDATE job_attempts SET status='active' WHERE id=${attempt}`;
+        for (const status of ["failed", "timeout", "orphan", "running"]) {
+          await sql`UPDATE jobs SET status=${status} WHERE id=${job}`;
+          await check(kinds, status);
+        }
+        await sql`UPDATE jobs SET status='provisioning' WHERE id=${job}`;
+        await sql`UPDATE job_attempt_effects SET status='unknown' WHERE effect_kind='provision'`;
+        await sql`INSERT INTO job_attempt_effects(attempt_id, job_id, effect_id, effect_kind, status)
+          VALUES(${attempt}, ${job}, 'destroy', 'sandbox_destroy', 'effect_pending')`;
+        await check(["provision", "sandbox_destroy"], "不隐藏未知结果或其他类型的未决操作");
+        await sql`UPDATE jobs SET status='succeeded' WHERE id=${job}`;
+        await check(["provision", "sandbox_destroy", "shared_asset_deliver"], "终态残留");
       });
 
       await t.test("缺陷 3 & 5：仅剩待核实用量时，排空/知识收口/对账 CLI 均不阻断且显式区分 unblocked_awaiting_usage", async () => {

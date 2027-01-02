@@ -28,7 +28,7 @@ test("unknown external effects are confirmation, never ordinary retry", () => {
   assert.equal(feedback.category, "unknown_external_effect");
   assert.equal(repairAllowsUnconditionalRetry(feedback), false);
   assert.match(feedback.next_step, /不能无条件重试/);
-  assert.deepEqual(feedback.accepted_effects, ["http.request ×1"]);
+  assert.deepEqual(feedback.accepted_effects, ["其他外部操作 ×1"]);
   assert.equal(feedback.unknown_effects[0]?.summary, "未决外部效果，请人工判断");
   assert.deepEqual(feedback.alternatives, []);
   assert.equal(classifyRepairCategory({ status: "failed", error: "sandbox exited", hasUnknownEffects: true }), "unknown_external_effect");
@@ -72,7 +72,7 @@ test("settled effects aggregate by kind and unknown effects keep per-kind copy",
     { effect_kind: "provision", status: "settled" },
     ...Array.from({ length: 46 }, () => ({ effect_kind: "gateway_model_request", status: "settled" })),
     { effect_kind: "gateway_model_request", status: "unknown" },
-  ]), ["provision ×1", "gateway_model_request ×46"]);
+  ]), ["沙箱准备 ×1", "模型网关请求 ×46"]);
 
   const noisy = projectRepairFeedback({
     status: "failed",
@@ -87,7 +87,7 @@ test("settled effects aggregate by kind and unknown effects keep per-kind copy",
       })),
     ],
   });
-  assert.deepEqual(noisy.accepted_effects, ["provision ×1", "gateway_model_request ×46"]);
+  assert.deepEqual(noisy.accepted_effects, ["沙箱准备 ×1", "模型网关请求 ×46"]);
   assert.equal(noisy.unknown_effects.length, 1);
   assert.equal(noisy.unknown_effects[0]?.effect_kind, "agent_run");
   assert.match(noisy.unknown_effects[0]?.summary ?? "", /请人工判断/);
@@ -109,7 +109,7 @@ test("all settled with no unknown is not unknown_external_effect", () => {
   });
   assert.notEqual(feedback.category, "unknown_external_effect");
   assert.equal(feedback.category, "permanent_failure");
-  assert.deepEqual(feedback.accepted_effects, ["provision ×1"]);
+  assert.deepEqual(feedback.accepted_effects, ["沙箱准备 ×1"]);
   assert.equal(feedback.unknown_effects.length, 0);
 });
 

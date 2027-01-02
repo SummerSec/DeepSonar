@@ -12,8 +12,8 @@ import { gatewayUsageAwaitingVerification } from "./gateway-usage-evidence.js";
  *
  * 1. 排空/升级/终态门禁（drainBlocking*）：
  *    阻断全部 `effect_pending` + 非待核实用量 `unknown`。
- * 2. 完成/画布/计划/知识/UI 投影（projectionBlocking*）：
- *    阻断非活跃在途 `effect_pending` + 非待核实用量 `unknown`。
+ * 2. 完成/画布/计划/知识门禁（projectionBlocking*）只豁免运行态三类在途效果；
+ *    单 Job 详情与诊断（projectionVisible*）另排除准备期的正常在途效果。
  * 3. 预算/断点/重放/溯源严守门禁（strict* / gatewayRecovery*）：
  *    显式阻断全部 `effect_pending` 与全部 `unknown`，绝不豁免待核实用量。
  */
@@ -58,15 +58,25 @@ export function projectionBlockingEffectForOwnerConditionSql(db: typeof sql) {
 }
 
 /**
- * 类别 2（诊断分列查询）：排除正常活跃在途 `effect_pending`，保留所有 `unknown`（由调用方按
- * `usage_awaiting_verification` 分列）与所有非活跃在途 `effect_pending`。
- * 要求调用方表别名为 `e`（job_attempt_effects）、`j`（jobs）、`a`（job_attempts）。
+ * 仅用于单 Job 详情、恢复诊断及其计数，不能代替排空或收口门禁。
+ * 在截断前排除正常在途效果；保留全部 `unknown` 供调用方按用量证据分列。
  */
-export function projectionVisibleUnsettledEffectConditionSql(db: typeof sql) {
+export function projectionVisibleUnsettledEffectConditionSql(db: typeof sql, provisioningAttemptId: string | null) {
   if (!isPostgresClient(db)) {
     return "(e.status = 'unknown' OR (e.status = 'effect_pending' AND NOT active_inflight_pending_effect))";
   }
-  return db`(e.status = 'unknown' OR (e.status = 'effect_pending' AND NOT ${activeInflightPendingEffectForJoinedAttemptSql(db)}))`;
+  const inflight = db`COALESCE(
+    j.finished_at IS NULL AND j.error IS NULL AND a.finished_at IS NULL AND a.error IS NULL
+    AND e.error IS NULL AND e.settled_at IS NULL
+    AND (j.lease_expires_at > now() OR (j.status='provisioning' AND j.lease_expires_at IS NULL))
+    AND COALESCE(j.execution_deadline_at, j.started_at + j.timeout_sec * interval '1 second', 'infinity') > now()
+    AND (${activeInflightPendingEffectForJoinedAttemptSql(db)} OR (
+      j.status='provisioning' AND a.id=${provisioningAttemptId} AND a.id=e.attempt_id AND a.job_id=j.id
+      AND a.status='active' AND NOT a.cancel_requested AND a.phase IN ('preparing','provision.effect_pending')
+      AND a.state_json->>'provision_failure_audit_id' IS NULL
+      AND e.effect_kind IN ('provision','shared_asset_deliver')
+    )), false)`;
+  return db`(e.status = 'unknown' OR (e.status = 'effect_pending' AND NOT ${inflight}))`;
 }
 
 /**
@@ -114,10 +124,7 @@ export function gatewayRecoveryUnresolvedEffectConditionSql(db: typeof sql, atte
   return db`(e.status = 'unknown' OR (e.status = 'effect_pending' AND NOT (e.effect_kind IN ('agent_run', 'agent_resume') AND e.attempt_id = ${attemptId})))`;
 }
 
-/**
- * 运行态 JS 过滤函数：与 `activeInflightPendingEffect*Sql` 同源，统一服务 `GET /jobs/:id` 与
- * `recovery-diagnostics.ts`，避免运行中正常在途 `effect_pending` 被误报为阻塞外部效果。
- */
+/** 仅识别运行态三类正常在途效果，不适用准备阶段的详情展示规则。 */
 export function isActiveInflightEffect(input: ActiveInflightPendingEffectInput): boolean {
   return isActiveInflightPendingEffect(input);
 }

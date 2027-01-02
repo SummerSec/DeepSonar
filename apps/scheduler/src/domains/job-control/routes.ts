@@ -52,7 +52,8 @@ import { projectJobProviderFields, projectJobSnapshot } from "../credential/proj
 import { projectContextDiagnostics } from "../context/index.js";
 import { readProvisionFailureEvidence } from "../../provision-failure-evidence.js";
 import { describeMissingEffectEvidence, gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
-import { isActiveInflightEffect } from "../job-attempt/effect-status-predicates.js";
+import { projectionVisibleUnsettledEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
+import { readLiveProvisioningAttemptId } from "./provisioning-projection.js";
 import { readRuntimeProcessEvidence } from "../../runtime-process-evidence.js";
 import {
   JOB_NOT_CANCELLABLE,
@@ -598,7 +599,8 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const { id } = req.params as { id: string };
     const [job] = await sql`SELECT * FROM jobs WHERE id = ${id}`;
     if (!job) return reply.code(404).send({ error: "not found" });
-    const [events, findings, attempts, effects, broadcasts, usage, canvases] = await Promise.all([
+    const provisioningAttemptId = await readLiveProvisioningAttemptId(sql, id, String(job.status));
+    const [events, findings, attempts, effectRows, broadcasts, usage, canvases] = await Promise.all([
       sql`SELECT id, job_seq, attempt_id, type, payload_json, created_at FROM events WHERE job_id = ${id} ORDER BY id LIMIT 50`,
       sql`SELECT id, fingerprint, title, severity, location, verify_status FROM findings WHERE job_id = ${id}`,
       sql`SELECT id, attempt_no, status, phase, replay_policy, cancel_requested, cancel_requested_at,
@@ -609,8 +611,11 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
                  e.resource_identity_json, e.intent_json, e.settlement_json, e.evidence_ref, e.error,
                  e.created_at, e.effect_started_at, e.settled_at, e.updated_at,
                  l.settlement_status AS ledger_settlement_status,
-                 ${gatewayUsageAwaitingVerification(sql)} AS usage_awaiting_verification
+                 ${gatewayUsageAwaitingVerification(sql)} AS usage_awaiting_verification,
+                 ${projectionVisibleUnsettledEffectConditionSql(sql, provisioningAttemptId)} AS visible_unsettled
             FROM job_attempt_effects e
+            JOIN jobs j ON j.id = e.job_id
+            LEFT JOIN job_attempts a ON a.id = e.attempt_id AND a.job_id = e.job_id
             LEFT JOIN job_usage_ledger l
               ON l.attempt_id = e.attempt_id
              AND l.effect_id = e.effect_id
@@ -671,23 +676,11 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const attemptById = new Map(attempts.map((attempt) => [String(attempt.id), attempt]));
     const blockingEffects: Array<Record<string, unknown>> = [];
     const usageAwaitingVerification: Array<Record<string, unknown>> = [];
-    for (const effect of effects) {
+    const effects = effectRows.map(({ visible_unsettled, ...effect }) => effect);
+    for (const effect of effectRows) {
+      if (!effect.visible_unsettled) continue;
       const effectStatus = String(effect.status);
-      if (effectStatus !== "unknown" && effectStatus !== "effect_pending") continue;
       const attempt = attemptById.get(String(effect.attempt_id));
-      if (
-        isActiveInflightEffect({
-          jobStatus: job.status,
-          attemptStatus: attempt?.status,
-          attemptCancelRequested: attempt?.cancel_requested,
-          effectStatus,
-          effectKind: effect.effect_kind,
-          effectAttemptId: String(effect.attempt_id),
-          attemptId: attempt ? String(attempt.id) : null,
-        })
-      ) {
-        continue;
-      }
       const awaitingUsage = effect.usage_awaiting_verification === true;
       const effectRowId = String(effect.id);
       const item = {
