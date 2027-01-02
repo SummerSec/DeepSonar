@@ -102,6 +102,7 @@ class EgressTraceTailer:
         self._inode: int | None = None
         self._offset = 0
         self._partial = b""
+        self._discarding_oversized_line = False
         self._started = False
         self._closed = False
         self.error_count = 0
@@ -159,20 +160,35 @@ class EgressTraceTailer:
             if not chunk:
                 break
             self._offset = fh.tell()
-            data = self._partial + chunk
+            pos = 0
+            if self._discarding_oversized_line:
+                nl = chunk.find(b"\n")
+                if nl < 0:
+                    continue
+                self._discarding_oversized_line = False
+                pos = nl + 1
+            data = self._partial + chunk[pos:]
             parts = data.split(b"\n")
             tail = parts.pop()
             for raw_line in parts:
-                self._emit_line(raw_line)
+                if len(raw_line) > _MAX_LINE_BYTES:
+                    self._report_error(ValueError("egress-trace line exceeded max buffer"))
+                else:
+                    self._emit_line(raw_line)
             if len(tail) > _MAX_LINE_BYTES:
-                self._partial = tail[-_MAX_LINE_BYTES:]
+                self._partial = b""
+                self._discarding_oversized_line = True
                 self._report_error(ValueError("egress-trace line exceeded max buffer"))
             else:
                 self._partial = tail
-        if flush_partial and self._partial:
-            tail = self._partial
-            self._partial = b""
-            self._emit_line(tail)
+        if flush_partial:
+            if self._discarding_oversized_line:
+                self._discarding_oversized_line = False
+                self._partial = b""
+            elif self._partial:
+                tail = self._partial
+                self._partial = b""
+                self._emit_line(tail)
 
     def _drain_locked(self, *, flush_partial: bool = False) -> None:
         try:
@@ -186,6 +202,7 @@ class EgressTraceTailer:
                 self._close_fh_locked()
                 self._inode = None
                 self._offset = 0
+                self._discarding_oversized_line = False
             return
 
         new_inode = int(getattr(st, "st_ino", 0))
@@ -200,21 +217,28 @@ class EgressTraceTailer:
             self._close_fh_locked()
             self._inode = None
             self._offset = 0
+            self._discarding_oversized_line = False
 
         if self._fh is None:
             try:
-                self._fh = self._path.open("rb")
-                self._inode = new_inode
+                fh = self._path.open("rb")
+                self._fh = fh
+                self._inode = int(os.fstat(fh.fileno()).st_ino)
                 self._offset = 0
                 self._partial = b""
+                self._discarding_oversized_line = False
             except OSError:
+                self._close_fh_locked()
                 return
         elif new_size < self._offset:
             # Same inode was truncated in place.
+            if self._partial or self._discarding_oversized_line:
+                self._report_error(ValueError("egress-trace truncated with partial line buffered"))
             try:
                 self._fh.seek(0)
                 self._offset = 0
                 self._partial = b""
+                self._discarding_oversized_line = False
             except OSError as exc:
                 self._report_error(exc)
                 return

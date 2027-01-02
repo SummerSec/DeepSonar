@@ -1929,17 +1929,15 @@ class _SchedulerIngestShipper:
                 self._drained.set()
             return False
 
+    def record_external_drop(self, message: str) -> None:
+        with self._lock:
+            self._pending_dropped += 1; self._total_dropped += 1; self._last_error = message; self._drained.clear()
+        self._wakeup.set()
+
     def _run_loop(self) -> None:
         while not self._stop.is_set():
-            did_work = self._drain_once()
-            if did_work:
-                continue
-            self._wakeup.wait(timeout=self._poll_interval_s)
-            self._wakeup.clear()
-        # Final best-effort drain on shutdown.
-        while self._drain_once():
-            pass
-
+            if not self._drain_once(): self._wakeup.wait(timeout=self._poll_interval_s); self._wakeup.clear()
+        while self._drain_once(): pass
 
 def _load_egress_trace_tailer_module() -> Any:
     try:
@@ -2777,10 +2775,9 @@ class DeepSonarTrafficAuditAddon:
         with self._tailer_lock:
             if not self._shipper_ready or not self._capture_enabled or not self._egress_trace_log_path or self._egress_trace_tailer is not None:
                 return
-            mod = _load_egress_trace_tailer_module()
-            tailer = mod.EgressTraceTailer(self._egress_trace_log_path, self.record_egress_trace_line)
-            self._egress_trace_tailer = tailer
-            tailer.start()
+            on_error = (lambda exc: self._shipper.record_external_drop(f"egress_trace_error:{exc}")) if self._shipper is not None else None
+            self._egress_trace_tailer = _load_egress_trace_tailer_module().EgressTraceTailer(self._egress_trace_log_path, self.record_egress_trace_line, on_error=on_error)
+            self._egress_trace_tailer.start()
 
     def _close_egress_trace_tailer(self) -> None:
         with self._tailer_lock:
