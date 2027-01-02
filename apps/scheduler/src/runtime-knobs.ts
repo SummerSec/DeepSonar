@@ -92,7 +92,7 @@ const piRpcSchema = z.object({
   rpc_max_event_bytes: z.number().int().min(1024 * 1024).max(PI_RPC_HARD_MAX_BYTES),
 });
 
-/** 只有创建 Job 时读取环境。显式关闭也要冻结，恢复时不得重新取默认值。 */
+/** 新建或明确按当前配置重跑时冻结传输设置。普通恢复继续使用原快照。 */
 function freezePiRpcLimits(env: NodeJS.ProcessEnv): PiRpcLimits {
   const enabled = env.DEEPSONAR_PI_RPC_CHUNKING?.trim().toLowerCase() ?? "";
   const bytes = env.DEEPSONAR_PI_RPC_CHUNK_BYTES?.trim();
@@ -438,15 +438,9 @@ export function resolveRuntimeKnobs(input: {
   };
 }
 
-export function freezeRuntimeKnobs(resolved: ResolvedRuntimeKnobs, options: {
-  env?: NodeJS.ProcessEnv; existing?: { snapshot: unknown };
-} = {}): FrozenRuntimeKnobs {
-  const previous = options.existing?.snapshot;
-  const rpc = options.existing
-    ? frozenPiRpcLimits(previous && typeof previous === "object" && "runtime_knobs" in previous ? previous.runtime_knobs : undefined)
-    : freezePiRpcLimits(options.env ?? process.env);
+export function freezeRuntimeKnobs(resolved: ResolvedRuntimeKnobs, options: { env?: NodeJS.ProcessEnv } = {}): FrozenRuntimeKnobs {
   return {
-    ...rpc,
+    ...freezePiRpcLimits(options.env ?? process.env),
     gateway_model_retries: resolveDefaultGatewayModelRetries(),
     stall_sec: resolved.stallSec,
     job_token_max_requests: resolved.jobTokenMaxRequests,

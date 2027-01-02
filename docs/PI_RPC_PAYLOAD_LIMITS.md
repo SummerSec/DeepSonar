@@ -21,7 +21,7 @@
 
 [基础镜像](../deploy/Dockerfile.agent)与[离线回归](../.github/workflows/ci.yml)共用 [npm 锁文件](../agent-harness/base-cli-runtime/package-lock.json)。核对基线 2027-01-02：`@earendil-works/pi-coding-agent@1.12.0`，包完整性 `sha512-DI7YaoRnLoudJD1Foj+eN1aqTuXowMkM8Biix+IAstlSNPOMSdcESqQO8/YGLenf/JZOBzt5Cgc4FZs+ZANtXQ==`。Pi 仍输出严格 JSONL。分片由[本仓库的发送进程](../packages/runtime-sandbox/src/pi-rpc-chunking.ts)完成，不修改 Pi 安装，也不依赖上游原生支持。
 
-[创建 Job](../apps/scheduler/src/job-runtime-freeze.ts) 时从调度器环境读取以下设置，写入 `agent_snapshot_json.runtime_knobs`。这些是传输设置，不接受模型、角色或项目覆盖。以下数值核对于 2027-01-02：
+[创建 Job](../apps/scheduler/src/job-runtime-freeze.ts) 或明确按当前配置重跑时，调度器读取以下环境设置，写入 `agent_snapshot_json.runtime_knobs`。这些是传输设置，不接受模型、角色或项目覆盖。以下数值核对于 2027-01-02：
 
 | 环境变量 | 冻结字段 | 规则 |
 | --- | --- | --- |
@@ -29,7 +29,7 @@
 | `DEEPSONAR_PI_RPC_CHUNK_BYTES` | `rpc_chunk_bytes` | 单片原始字节上限，默认 4 MiB。只接受 65536–4194304 的十进制整数；下限保证硬上限以内不超过最大分片数。 |
 | `DEEPSONAR_PI_RPC_MAX_EVENT_BYTES` | `rpc_max_event_bytes` | 单帧默认仍为 **8 MiB**。沿用 1 MiB–256 MiB 范围，非法值按原规则取默认。 |
 
-启动、恢复和同一 Job 重跑沿用原值。历史快照没有整组字段时不开启分片，按原默认单帧限制读取；只有部分字段或字段非法时拒绝运行。关闭时同时停用发送和重组，收到 `chunk` 直接拒绝。设置变更只影响新 Job，不能用改环境的方式切换在途任务的一端。
+启动和普通恢复（`resume-frozen`）沿用原快照。修改设置不会重写已有 Job；显式 `rerun-current` 通过准入后才用新快照替换当前快照。当前配置无法解析时返回 `409 SNAPSHOT_STALE`，保留原快照。历史快照没有整组字段时不开启分片，按原默认单帧限制读取；只有部分字段或字段非法时拒绝运行。关闭时同时停用发送和重组，收到 `chunk` 直接拒绝。
 
 [Pi 适配器](../packages/runtime-sandbox/src/runtime-adapters.ts)在沙箱中用 Node 启动原命令，stdin 和 stderr 直通。发送进程按 LF 收集当前事件，剥离可选 CR，按字节计数。未超过单帧上限的事件原样发送；超出时按原始字节切片，逐片编码为 `{type:"chunk", id, seq, total, data}`，`data` 为标准 base64。按单帧上限为 JSON 包装和换行预留空间，再计算实际片长，并在写出前复核长度。写端遇到背压会等待读端，不缓存下一组事件。保留子进程退出码与信号，截断或超限不会因正常关闭 stdin 被当作成功。
 
@@ -89,4 +89,4 @@ Management API `GET /jobs/:id/evidence/runtime` 沿用 `tasks:read` 和现有项
 
 `pnpm ci:integration:authz-boundaries` 在隔离 PostgreSQL 中运行[授权回读测试](../apps/scheduler/src/authorization-boundaries.integration.test.ts)。先在 `agent-harness/base-cli-runtime` 执行 `npm ci --omit=dev --ignore-scripts --no-audit --no-fund`，再按 CI 设置测试数据库。使用[真实 Pi 入口](../apps/scheduler/src/pi-rpc-large.fixture.ts)、临时工作区和回环模型服务。核对基线 2027-01-02：合成工具通过 `onUpdate` 报告 80 MiB，Pi 发出 `tool_execution_update`。测试检查默认 8 MiB 上限、21 个分片、正常结算、Attempt 归档、跨项目拒绝、授权 GET 逐字节回读和独立标记脱敏。
 
-`pnpm ci:unit:runtime-sandbox` 覆盖帧边界、乱序、冲突、超时、分片尾帧与真实失败；`pnpm ci:unit:dispatch-limits` 检查冻结和重跑；`pnpm ci:unit:recovery` 检查持久索引、读取预算与损坏归档。重组、解析、脱敏和 HTTP 序列化各有有界副本，原始字节上限不是进程 RSS 限额。隔离回归不覆盖生产镜像部署、真实模型、并发容量或生产两周错误率。
+`pnpm ci:unit:runtime-sandbox` 覆盖帧边界、乱序、冲突、超时、分片尾帧与真实失败；`pnpm ci:unit:dispatch-limits` 检查冻结字段；`pnpm ci:integration:recovery` 检查恢复、重跑及过期配置拒绝；`pnpm ci:unit:recovery` 检查持久索引、读取预算与损坏归档。重组、解析、脱敏和 HTTP 序列化各有有界副本，原始字节上限不是进程 RSS 限额。隔离回归不覆盖生产镜像部署、真实模型、并发容量或生产两周错误率。

@@ -34,9 +34,8 @@ test("#2107 新 Job 默认分片，环境变化不影响快照和显式关闭选
   const second = freezeRuntimeKnobs(resolved, { env: settings });
   settings.DEEPSONAR_PI_RPC_CHUNKING = "on";
   const third = freezeRuntimeKnobs(resolved, { env: settings });
-  const rerun = freezeRuntimeKnobs(resolved, { env: settings, existing: { snapshot: { runtime_knobs: second } } });
-  assert.deepEqual(rerun, second);
-  assert.equal(third.rpc_chunking, true);
+  assert.deepEqual(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: second }), second);
+  assert.deepEqual(third, { ...second, rpc_chunking: true });
   const stored = frozenRuntimeKnobsFromSnapshot({ runtime_knobs: first });
   assert.ok(stored);
   assert.deepEqual(frozenPiRpcLimits(stored), { rpc_chunking: true, rpc_chunk_bytes: 4194304, rpc_max_event_bytes: 8388608 });
