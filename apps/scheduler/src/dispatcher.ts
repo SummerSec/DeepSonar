@@ -3,9 +3,10 @@ import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
 import { isRealType, readWorkerAdmission, type WorkerJob } from "./dispatch-worker-capacity.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
-import { databaseConflictSummary, sanitizeTerminalMessage } from "./db-conflict-retry.js";
+import { DB_CONFLICT_BACKOFF_MS, DB_CONFLICT_MAX_ATTEMPTS, databaseConflictSummary, isRetryableDatabaseConflict, sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
-import { destroyObservedRuntimeBeforeFail, finishObservedRuntimeCleanupInTx } from "./runtime-process-cleanup.js";
+import { destroyObservedRuntime } from "./runtime-process-cleanup.js";
+import { defaultConvergeTerminalJob } from "./reaper.js";
 import { humanExecutionStartedAt } from "./domains/job-control/human-continuation-clock.js";
 import { preflightHumanContinuation, assertContinuationExecutionOwner, hasHumanOrRepairBoundary, lockCurrentProvisioningAttempt, lockProvisioningAttemptOwner } from "./domains/job-control/human-continuation-dispatch.js";
 import { assertPtyRecoveryExecutionAuthorized, UnauthorizedPtyRecoveryError } from "./domains/job-lifecycle/auto-recovery.js";
@@ -52,7 +53,7 @@ import {
 import { isOfficialRuntimeImageKey, RuntimeImageNotReadyError } from "./runtime-images.js";
 import { noteCopyMarker as noteCopyMarkerForJob } from "./copy-progress-marker.js";
 import { runWithCopyMarkers } from "./copy-progress-wiring.js";
-import { createSqlJobLifecycleApplication, lockActiveExecution } from "./domains/job-lifecycle/index.js";
+import { createSqlJobLifecycleApplication, lockActiveExecution, recordPendingTerminalCloseout } from "./domains/job-lifecycle/index.js";
 import {
   graphEligibilityReason,
   graphEligibilityReasonFromDb,
@@ -765,6 +766,21 @@ export function jobVolumeAllocation(jobId: string, attemptId: string, generation
   };
 }
 
+// 只重试数据库已明确拒绝的整笔结算。连接断开时提交结果未知，不重试，也不重跑执行器。
+async function commitDispatcherFailure<T>(jobId: string, attemptId: string, settle: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await settle();
+    } catch (error) {
+      const code = error instanceof Error && "code" in error ? String(error.code) : "unknown";
+      const retry = attempt < DB_CONFLICT_MAX_ATTEMPTS && (code === "XX000" || isRetryableDatabaseConflict(error));
+      console.error("[dispatcher] 失败终态提交异常", { jobId, attemptId, code, attempt, retry });
+      if (!retry) throw error;
+      await new Promise(resolve => setTimeout(resolve, DB_CONFLICT_BACKOFF_MS * 2 ** (attempt - 1)));
+    }
+  }
+}
+
 async function runJob(jobId: string, attemptId: string, createProbe: CreateCircuitProbe | null = null) {
   let stopLease: (() => void) | null = null;
   let handle: { sandboxId: string } | null = null;
@@ -785,6 +801,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
   /** 设备租约（#495）：申请到之后必须在 finally 释放，Reaper 兜底过期。 */
   let deviceLease: DeviceLeaseHandle | null = null;
   let sandboxCleanupHandled = false;
+  let settlementPending = false;
   try {
     const [job] = await sql`SELECT * FROM jobs WHERE id = ${jobId}`;
     if (!job) return;
@@ -1267,9 +1284,11 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       }).catch((err) => console.error("[dispatcher] opensandbox upload circuit success record failed:", err));
     }
   } catch (e) {
+    settlementPending = true;
     const [current] = await sql<{ status: string; latest_attempt_id: string | null; project_id: string; canvas_id: string | null; type: string }[]>`
       SELECT j.status, j.project_id, j.canvas_id, j.type, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
       FROM jobs j WHERE j.id = ${jobId}`;
+    settlementPending = false;
     const unauthorizedPtyRecovery = e instanceof UnauthorizedPtyRecoveryError;
     if ((current?.latest_attempt_id !== attemptId)
       || (e instanceof SharedAssetLifecycleConflictError && e.reason === "stale_attempt")
@@ -1283,6 +1302,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       if (e instanceof AggregateError) throw e;
       return;
     }
+    settlementPending = true;
     // 试派失败先于自动重排结算，避免重排的提前返回漏掉上传故障。
     const uploadTrial = isOpenSandboxUploadTrial(attemptId);
     const recordUploadFailure = () => recordOpenSandboxJobOutcome({
@@ -1315,6 +1335,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         return false;
       });
       if (retried) {
+        settlementPending = false;
         inc("deepsonar_sandbox_provision_retry_total");
         if (isWorkerPlaneNoCapacityError(e)) noteWorkerCapacityWake();
         return;
@@ -1326,6 +1347,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         return false;
       });
       if (retried) {
+        settlementPending = false;
         inc("deepsonar_pi_stream_truncation_retry_total");
         return;
       }
@@ -1339,6 +1361,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         return false;
       });
       if (retried) {
+        settlementPending = false;
         console.error(`[dispatcher] context_window_exceeded compact-retry scheduled job=${jobId}`);
         inc("deepsonar_context_window_exceeded_retry_total");
         void recordSystemAudit({
@@ -1432,17 +1455,8 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         },
       });
     }
-    // Destroy an observed sandbox before marking the Job terminal so `agent_run` settles in the
-    // same transaction as `failExecution` and Plan advancement never trips a false unknown effect.
-    const preCleanup = !nativeStatus && handle && attemptId && agentRunExternalStarted
-      ? await destroyObservedRuntimeBeforeFail(sql, runner, { jobId, attemptId, sandboxId: handle.sandboxId }).catch((err) => {
-          console.error(`[dispatcher] 失败前观测沙箱清理失败 ${handle!.sandboxId}:`, err);
-          return null;
-        })
-      : null;
-    // Canvas-first：先锁画布再 fail Job / 写节点 / 推进 Hub，避免和 ingest 交叉成 40P01。
-    let preCleanupStatus: "confirmed" | "failed" | "stale" | null = null;
-    const failedRow = await sql.begin(async (txRaw) => {
+    // 先提交终态，已观测执行把后续清理与计划推进交给同一份可恢复凭证。
+    const settled = await commitDispatcherFailure(jobId, attemptId, () => sql.begin(async (txRaw) => {
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const tx = txRaw as unknown as typeof sql;
       const [locator] = await tx<{
@@ -1456,9 +1470,10 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         SELECT id, type, canvas_id, project_id, priority, payload_json FROM jobs WHERE id = ${jobId}`;
       const canvasId = (locator?.canvas_id as string | null) ?? null;
       await lockCanvasForConvergence(tx, canvasId);
-      if (preCleanup) await lockContinuationBudget(tx, jobId, false);
       const [owner] = await tx`
-        SELECT j.canvas_id, j.project_id, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
+        SELECT j.canvas_id, j.project_id, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id,
+          EXISTS (SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND e.attempt_id=${attemptId}
+            AND e.effect_kind='agent_run' AND jsonb_array_length(COALESCE(e.intent_json->'host_process_audits','[]'::jsonb))>0) AS observed
         FROM jobs j WHERE j.id = ${jobId} FOR NO KEY UPDATE OF j`;
       if (!owner || owner.canvas_id !== canvasId || owner.project_id !== locator?.project_id
         || owner.latest_attempt_id !== attemptId) return null;
@@ -1469,7 +1484,14 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       const txLifecycle = createSqlJobLifecycleApplication(tx);
       const row = await txLifecycle.failExecution(jobId, attemptId, msg, { reason: failureReason });
       if (!row) return null;
-      if (preCleanup) preCleanupStatus = await finishObservedRuntimeCleanupInTx(tx, preCleanup);
+      if (owner.observed && handle && agentRunExternalStarted && !nativeStatus && !unauthorizedPtyRecovery && !gatewaySnapshotPreflightRejected) {
+        const sandboxId = handle.sandboxId;
+        await recordPendingTerminalCloseout(tx, {
+          jobId, terminalStatus: "failed", terminalAt: String(row.terminal_at), reason: "dispatcher_failure",
+          isPlatformStop: false, sandboxId,
+        });
+        return { row, sandboxId };
+      }
       await tx`
         UPDATE canvas_nodes SET status = 'failed', updated_at = now()
         WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]}) AND status IN ('running','pending')`;
@@ -1516,17 +1538,23 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           );
         }
       }
-      return row;
-    });
-    if (preCleanupStatus && preCleanupStatus !== "stale" && failedRow) sandboxCleanupHandled = true;
-    if (failedRow) inc("deepsonar_jobs_failed_total", { reason: failureReason });
-    const failed = failedRow ? [failedRow] : [];
-    if (failed[0]?.type === "verify_finding") {
+      return { row, sandboxId: null };
+    }));
+    settlementPending = false;
+    if (!settled) return;
+    inc("deepsonar_jobs_failed_total", { reason: failureReason });
+    if (settled.sandboxId) {
+      sandboxCleanupHandled = true;
+      await destroyObservedRuntime(sql, runner, { jobId, attemptId, sandboxId: settled.sandboxId });
+      await defaultConvergeTerminalJob(settled.row, "failed", false, "dispatcher_failure");
+      return;
+    }
+    if (settled.row.type === "verify_finding") {
       await recoverVerifyJobTerminal(jobId, "failed", msg, { deferHub: gatewaySnapshotPreflightRejected || unauthorizedPtyRecovery }).catch((err) =>
         console.error(`[dispatcher] verify recovery failed:`, err),
       );
     }
-    if (failed[0]?.type === "report") {
+    if (settled.row.type === "report") {
       await sql.begin(async (tx) => {
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         await finalizeReportJob(tx as unknown as typeof sql, jobId, { failed: true, error: msg });
@@ -1535,6 +1563,10 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
   } finally {
     stopLease?.();
     releaseOpenSandboxUploadTrial(attemptId);
+    if (settlementPending) {
+      sandboxCleanupHandled = true;
+      console.error("[dispatcher] 终态未确认，保留资源由 Reaper 接管", { jobId, attemptId, sandboxId: handle?.sandboxId });
+    }
     if (attemptId && handle && !sandboxCleanupHandled) {
       await drainTrafficAuditAttemptBeforeDestroy(attemptId).catch((err) => warnSwallowedError("dispatcher", "drain_traffic_audit_before_destroy", err, { jobId, attemptId }));
     }
@@ -1556,7 +1588,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     }
     // Asset-bearing retries mint credentials only after this lock; also skip
     // Job-wide credentials/device cleanup when the latest owner already changed.
-    await cleanupSharedAssetsForJob({ jobId, attemptId }, async (assertCurrent) => {
+    if (!settlementPending) await cleanupSharedAssetsForJob({ jobId, attemptId }, async (assertCurrent) => {
       if (deviceLease) await releaseDeviceLeasesForJobQuietly(jobId, "attempt_terminal").catch((err) => warnSwallowedError("dispatcher", "release_device_leases", err, { jobId }));
       await revokeJobTokens(jobId, "dispatcher_cleanup").catch((err) => warnSwallowedError("dispatcher", "revoke_job_tokens", err, { jobId }));
       if (platformCapability) await revokeJobCapabilityTokens(jobId).catch((err) => warnSwallowedError("dispatcher", "revoke_job_capability_tokens", err, { jobId }));
@@ -1568,7 +1600,8 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       console.error(`[dispatcher] 共享资产卷/生命周期回收失败 ${jobId}:`, e);
     });
     deviceLease = null;
-    platformCapability = null; if (attemptId) await closeTrafficAuditAttempt(jobId, attemptId);
+    platformCapability = null;
+    if (attemptId && !settlementPending) await closeTrafficAuditAttempt(jobId, attemptId);
   }
 }
 

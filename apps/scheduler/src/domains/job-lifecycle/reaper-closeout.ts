@@ -7,6 +7,7 @@ export type ReaperCloseoutTerminalStatus = "timeout" | "failed" | "orphan";
 export type ReaperCloseoutReason =
   | "platform_stop"
   | "recovery_stop"
+  | "dispatcher_failure"
   | "timeout"
   | "provision_stuck"
   | "stalled"
@@ -20,6 +21,7 @@ export interface PendingTerminalCloseoutRecord {
   reason: ReaperCloseoutReason;
   isPlatformStop: boolean;
   sandboxId: string | null;
+  cleanupDone?: boolean;
 }
 
 /**
@@ -47,6 +49,15 @@ export async function recordPendingTerminalCloseout(
        AND status = ${input.terminalStatus}
        AND finished_at IS NOT NULL
        AND EXTRACT(EPOCH FROM finished_at)::text = ${input.terminalAt}`;
+}
+
+/** 只记已完成的外部清理，不能把未完成的计划、画布收尾一起标成完成。 */
+export async function recordTerminalCleanupDone(db: typeof sql, input: PendingTerminalCloseoutRecord): Promise<void> {
+  await db`UPDATE jobs SET payload_json = jsonb_set(payload_json, '{reaper_terminal_closeout,cleanup_done}', 'true')
+    WHERE id=${input.jobId} AND status=${input.terminalStatus}
+      AND EXTRACT(EPOCH FROM finished_at)::text=${input.terminalAt}
+      AND payload_json->'reaper_terminal_closeout'->>'terminal_at'=${input.terminalAt}
+      AND payload_json->'reaper_terminal_closeout'->>'status'='pending'`;
 }
 
 /**
@@ -90,12 +101,14 @@ export async function listPendingTerminalCloseouts(
     reason: string;
     is_platform_stop: boolean;
     sandbox_id: string | null;
+    cleanup_done: boolean;
   }>>`
     SELECT j.id AS job_id,
            j.payload_json->'reaper_terminal_closeout'->>'terminal_status' AS terminal_status,
            j.payload_json->'reaper_terminal_closeout'->>'terminal_at' AS terminal_at,
            j.payload_json->'reaper_terminal_closeout'->>'reason' AS reason,
            COALESCE((j.payload_json->'reaper_terminal_closeout'->>'is_platform_stop')::boolean, false) AS is_platform_stop,
+           j.payload_json->'reaper_terminal_closeout'->'cleanup_done' = 'true'::jsonb AS cleanup_done,
            j.sandbox_id
       FROM jobs j
      WHERE j.payload_json->'reaper_terminal_closeout'->>'status' = 'pending'
@@ -113,5 +126,6 @@ export async function listPendingTerminalCloseouts(
       reason: (row.reason || "timeout") as ReaperCloseoutReason,
       isPlatformStop: Boolean(row.is_platform_stop),
       sandboxId: row.sandbox_id ? String(row.sandbox_id) : null,
+      cleanupDone: row.cleanup_done === true,
     }));
 }

@@ -202,6 +202,11 @@ function classifyRowLockError(error: unknown): "lock_timeout" | "statement_timeo
   return "error";
 }
 
+// 同一条截止判据同时用于超时领取和其他扫描的排除条件，批次降级到逐行时也不改变优先级。
+function executionTimeoutDue(tx: JobLifecycleDatabase) {
+  return tx`(started_at IS NOT NULL AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now())`;
+}
+
 async function applyReaperLockTimeout(tx: JobLifecycleDatabase, timeoutMs: number | undefined): Promise<void> {
   if (timeoutMs === undefined) return;
   const clamped = Math.max(50, Math.min(60_000, Math.trunc(timeoutMs)));
@@ -649,15 +654,15 @@ export function createSqlJobLifecycleApplication(
         await applyReaperLockTimeout(tx, reaperLockTimeoutMs);
         // 正在进行受治理 completion_recovery（最新 state 尚未 closed）的 Job 由恢复泵按
         // platform_recovery_deadline / platform_recovery_stop 权威收口，普通超时扫描不得抢先改写。
+        const timeoutDue = executionTimeoutDue(tx);
         const result = await executeIsolatedReapBatch(
           tx,
           "execution_timeout",
-          async (batchTx) => (await batchTx`
+          async (batchTx) => batchTx<Record<string, unknown>[]>`
             WITH due(due_id, prev_status) AS (
               SELECT id, status FROM jobs
               WHERE status IN ('claimed','provisioning','running')
-                AND started_at IS NOT NULL
-                AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                AND ${timeoutDue}
                 AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                 AND NOT EXISTS (
@@ -688,15 +693,14 @@ export function createSqlJobLifecycleApplication(
               AND COALESCE(jobs.execution_deadline_at,jobs.started_at+jobs.timeout_sec*interval '1 second') < now()
               AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
-            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, due.prev_status, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, due.prev_status, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`,
           async (rowTx, id) => {
             const [row] = await rowTx`
               WITH due(due_id, prev_status) AS (
                 SELECT id, status FROM jobs
                 WHERE id = ${id}
                   AND status IN ('claimed','provisioning','running')
-                  AND started_at IS NOT NULL
-                  AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                  AND ${timeoutDue}
                   AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                   AND NOT EXISTS (
@@ -877,13 +881,16 @@ export function createSqlJobLifecycleApplication(
     async reapLeaseOrphans() {
       return atomically(async (tx) => {
         await applyReaperLockTimeout(tx, reaperLockTimeoutMs);
+        // 超时优先。即使另一条扫描尚未拿锁、跳过锁行或本批已满，租约扫描也不能抢走过期任务。
+        const beforeDeadline = tx`NOT ${executionTimeoutDue(tx)}`;
         const result = await executeIsolatedReapBatch(
           tx,
           "lease_orphans",
-          async (batchTx) => (await batchTx`
+          async (batchTx) => batchTx<Record<string, unknown>[]>`
             WITH due(due_id) AS (
               SELECT id FROM jobs
               WHERE status = 'running'
+                AND ${beforeDeadline}
                 AND lease_expires_at IS NOT NULL
                 AND lease_expires_at < now()
                 AND COALESCE(heartbeat_at, '-infinity'::timestamptz) < lease_expires_at
@@ -903,6 +910,7 @@ export function createSqlJobLifecycleApplication(
             FROM due
             WHERE jobs.id = due.due_id
               AND jobs.status = 'running'
+              AND ${beforeDeadline}
               AND jobs.lease_expires_at IS NOT NULL
               AND jobs.lease_expires_at < now()
               AND COALESCE(jobs.heartbeat_at, '-infinity'::timestamptz) < jobs.lease_expires_at
@@ -912,13 +920,14 @@ export function createSqlJobLifecycleApplication(
               ) < jobs.lease_expires_at
               AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
-            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`,
           async (rowTx, id) => {
             const [row] = await rowTx`
               WITH due(due_id) AS (
                 SELECT id FROM jobs
                 WHERE id = ${id}
                   AND status = 'running'
+                  AND ${beforeDeadline}
                   AND lease_expires_at IS NOT NULL
                   AND lease_expires_at < now()
                   AND COALESCE(heartbeat_at, '-infinity'::timestamptz) < lease_expires_at
@@ -936,6 +945,7 @@ export function createSqlJobLifecycleApplication(
               FROM due
               WHERE jobs.id = due.due_id
                 AND jobs.status = 'running'
+                AND ${beforeDeadline}
                 AND jobs.lease_expires_at IS NOT NULL
                 AND jobs.lease_expires_at < now()
                 AND COALESCE(jobs.heartbeat_at, '-infinity'::timestamptz) < jobs.lease_expires_at
@@ -1020,6 +1030,7 @@ export function createSqlJobLifecycleApplication(
               started_at,
               COALESCE((SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id), started_at)
             )`;
+        const bothExpired = tx`(lease_expires_at IS NOT NULL AND lease_expires_at < now() AND ${executionTimeoutDue(tx)})`;
         const leaseLive = tx`(
               lease_expires_at IS NOT NULL
               AND lease_expires_at > now()
@@ -1165,12 +1176,13 @@ export function createSqlJobLifecycleApplication(
         const result = await executeIsolatedReapBatch(
           tx,
           "stalled_execution",
-          async (batchTx) => (await batchTx`
+          async (batchTx) => batchTx<Record<string, unknown>[]>`
             WITH due(due_id) AS (
               SELECT id FROM jobs
               WHERE status = 'running'
                 AND started_at IS NOT NULL
                 AND ${configuredSec}::int > 0
+                AND NOT ${bothExpired}
                 AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
                 AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
@@ -1192,7 +1204,7 @@ export function createSqlJobLifecycleApplication(
               AND jobs.status = 'running'
               AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
-            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`,
           async (rowTx, id) => {
             const [row] = await rowTx`
               WITH due(due_id) AS (
@@ -1201,6 +1213,7 @@ export function createSqlJobLifecycleApplication(
                   AND status = 'running'
                   AND started_at IS NOT NULL
                   AND ${configuredSec}::int > 0
+                  AND NOT ${bothExpired}
                   AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
                   AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')

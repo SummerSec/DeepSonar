@@ -14,7 +14,7 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
   process.env.DEEPSONAR_AUTH_REQUIRED = "true"; process.env.DEEPSONAR_MASTER_KEY = "34".repeat(32);
   const [{ default: Fastify }, { default: websocket }, { sql, migrate }, { registerRoutes }, attempts,
     { recordRuntimeProcessEvidence }, { cleanupDispatcherSandbox },
-    { destroyObservedRuntime, destroyObservedRuntimeBeforeFail, finishObservedRuntimeCleanupInTx, reconcileObservedRuntimeCleanup },
+    { destroyObservedRuntime, reconcileObservedRuntimeCleanup },
     { generateToken }, { releaseOrphanSandboxLeases }, { resolveAgentSnapshotForJob },
     { freezeAgentSnapshotNetworkPolicy }, { freezeJobRuntimeConfiguration }] = await Promise.all([
     import("fastify"), import("@fastify/websocket"), import("./db.js"), import("./routes.js"), import("./domains/job-attempt/index.js"),
@@ -330,31 +330,47 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
         await singleConnPool.end({ timeout: 2 });
       }
     });
-    await t.test("destroyObservedRuntimeBeforeFail settles agent_run atomically with failExecution and rejects stale prepares", async () => {
+    await t.test("撤销凭据的强制审计失败时整笔终态回滚", async () => {
       const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/application.js");
-      const { lockCanvasForConvergence } = await import("./core.js");
-      const { lockContinuationBudget } = await import("./domains/job-control/continuation-budget.js");
-      for (const ok of [true, false]) {
+      const owner = await fixture(false, false);
+      await sql`CREATE FUNCTION reject_revocation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '撤销审计失败'; END $$`;
+      await sql`CREATE TRIGGER reject_revocation BEFORE INSERT ON audit_logs FOR EACH ROW
+        WHEN (NEW.action='job_token.revoke') EXECUTE FUNCTION reject_revocation()`;
+      try {
+        await assert.rejects(createSqlJobLifecycleApplication().failExecution(owner.jobId, owner.attemptId, "失败", { reason: "exception" }), /撤销审计失败/);
+        const [row] = await sql`SELECT j.status, a.status AS attempt, t.status AS token,
+          (SELECT count(*)::int FROM audit_logs WHERE action='job.status_transition' AND resource_id=j.id::text) AS transitions
+          FROM jobs j JOIN job_attempts a ON j.id=a.job_id JOIN job_tokens t ON j.id=t.job_id WHERE j.id=${owner.jobId}`;
+        assert.deepEqual([row.status, row.attempt, row.token, row.transitions], ["running", "active", "active", 0]);
+        assert.equal((await effect(owner.jobId)).status, "effect_pending");
+      } finally {
+        await sql`DROP TRIGGER reject_revocation ON audit_logs`;
+      }
+    });
+    await t.test("失败终态提交后清理，只有原围栏能结清 agent_run", async () => {
+      const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/application.js");
+      const fail = async () => {
         const owner = await fixture(false, false);
-        const pre = await destroyObservedRuntimeBeforeFail(sql, {
+        const row = await createSqlJobLifecycleApplication().failExecution(owner.jobId, owner.attemptId, "运行失败", { reason: "runtime_error" });
+        assert.ok(row);
+        assert.equal((await effect(owner.jobId)).status, "unknown");
+        return owner;
+      };
+      for (const ok of [true, false]) {
+        const owner = await fail();
+        let calls = 0;
+        const cleanup = () => destroyObservedRuntime(sql, {
           destroy: async () => {
-            await assertFenced(owner.jobId);
+            calls++;
+            const [job] = await sql`SELECT j.status, t.status AS token FROM jobs j JOIN job_tokens t ON t.job_id=j.id WHERE j.id=${owner.jobId}`;
+            assert.deepEqual([job.status, job.token], ["failed", "revoked"]);
             const [canvasLockOk] = await sql.begin(async tx => tx`SELECT id FROM canvases WHERE id=${owner.canvasId} FOR UPDATE NOWAIT`);
             assert.equal(canvasLockOk.id, owner.canvasId);
-            if (!ok) throw new Error("controlled pre-fail destroy error");
+            if (!ok) throw new Error("受控销毁失败");
           },
         }, owner, 5_000);
-        assert.ok(pre);
-        assert.equal(pre.outcome, ok ? "confirmed" : "destroy_failed");
-        const status = await sql.begin(async txRaw => {
-          const tx = txRaw as unknown as typeof sql;
-          await lockCanvasForConvergence(tx, owner.canvasId);
-          await lockContinuationBudget(tx, owner.jobId, false);
-          const row = await createSqlJobLifecycleApplication(tx).failExecution(owner.jobId, owner.attemptId, "runtime failure", { reason: "runtime_error" });
-          assert.ok(row);
-          return finishObservedRuntimeCleanupInTx(tx, pre);
-        });
-        assert.equal(status, ok ? "confirmed" : "failed");
+        assert.deepEqual(await Promise.all([cleanup(), cleanup()]), [ok, ok]);
+        assert.equal(calls, 1);
         assert.equal((await effect(owner.jobId)).status, ok ? "settled" : "unknown");
         assert.equal((await effect(owner.jobId)).intent_json.host_cleanup.state, ok ? "confirmed" : "pending");
         if (!ok) {
@@ -364,32 +380,24 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
       }
       // Stale prepare fences (missing fence, replaced prepare_id, or newer observation audit) MUST refuse settlement.
       for (const staleMode of ["missing_fence", "replaced_prepare", "newer_observation"] as const) {
-        const owner = await fixture(false, false);
-        const pre = await destroyObservedRuntimeBeforeFail(sql, { destroy: async () => {} }, owner, 5_000);
-        assert.ok(pre);
-        if (staleMode === "missing_fence") {
-          await sql`UPDATE job_attempt_effects SET intent_json=intent_json - 'host_cleanup' WHERE job_id=${owner.jobId} AND effect_kind='agent_run'`;
-        } else if (staleMode === "replaced_prepare") {
-          await sql`UPDATE job_attempt_effects SET intent_json=jsonb_set(intent_json,'{host_cleanup,prepare_id}',to_jsonb(${randomUUID()}::text))
-            WHERE job_id=${owner.jobId} AND effect_kind='agent_run'`;
-        } else {
-          await recordRuntimeProcessEvidence(sql, owner, {
-            process_sequence: 2, process_id: "controlled-pty-2",
-            diagnostic: { source: "opensandbox_pty", phase: "stream", termination: "transport_error",
-              exit_frame: null, websocket_close: { code: 1006, reason: "", was_clean: false },
-              websocket_error: null, connection_lifetime_ms: 42, host_kill_requested: false, close_requested: false },
-            cleanup: null,
-          });
-        }
-        const status = await sql.begin(async txRaw => {
-          const tx = txRaw as unknown as typeof sql;
-          await lockCanvasForConvergence(tx, owner.canvasId);
-          await lockContinuationBudget(tx, owner.jobId, false);
-          const row = await createSqlJobLifecycleApplication(tx).failExecution(owner.jobId, owner.attemptId, "runtime failure", { reason: "runtime_error" });
-          assert.ok(row);
-          return finishObservedRuntimeCleanupInTx(tx, pre);
-        });
-        assert.equal(status, "stale", staleMode);
+        const owner = await fail();
+        const settled = await destroyObservedRuntime(sql, { destroy: async () => {
+          if (staleMode === "missing_fence") {
+            await sql`UPDATE job_attempt_effects SET intent_json=intent_json - 'host_cleanup' WHERE job_id=${owner.jobId} AND effect_kind='agent_run'`;
+          } else if (staleMode === "replaced_prepare") {
+            await sql`UPDATE job_attempt_effects SET intent_json=jsonb_set(intent_json,'{host_cleanup,prepare_id}',to_jsonb(${randomUUID()}::text))
+              WHERE job_id=${owner.jobId} AND effect_kind='agent_run'`;
+          } else {
+            await recordRuntimeProcessEvidence(sql, owner, {
+              process_sequence: 2, process_id: "controlled-pty-2",
+              diagnostic: { source: "opensandbox_pty", phase: "stream", termination: "transport_error",
+                exit_frame: null, websocket_close: { code: 1006, reason: "", was_clean: false },
+                websocket_error: null, connection_lifetime_ms: 42, host_kill_requested: false, close_requested: false },
+              cleanup: null,
+            });
+          }
+        } }, owner, 5_000);
+        assert.equal(settled, false, staleMode);
         const eff = await effect(owner.jobId);
         assert.equal(eff.status, "unknown", staleMode);
         assert.notEqual(eff.intent_json.host_cleanup?.state, "confirmed", staleMode);
