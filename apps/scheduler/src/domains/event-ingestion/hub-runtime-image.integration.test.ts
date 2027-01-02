@@ -267,6 +267,23 @@ if (!testDatabaseUrl) {
         SELECT COUNT(*)::int AS count FROM jobs
         WHERE canvas_id = ${canvasId} AND type = 'review' AND parent_job_id = ${hubCli}`;
       assert.equal(cliJob?.count, 0, "CLI-incompatible image proposal must not create a Worker Job");
+
+      // #2199：同一个 Hub 先收到可修正的拒绝，更新选模后再提交。透传也不能绕过已知下线。
+      const { coolDownModel } = await import("../provider-adapter/model-catalog-health.js");
+      const hubModel = await makeHubJob();
+      const proposal = (model_ref: string) => ({ intents: [{ ...intent("核对当前凭据的可用模型", "deepsonar-base", "dsh"),
+        provider: "openai", model_ref }] });
+      const rejected = (error: unknown) => error instanceof ControlInputError && error.code === "invalid_model" && error.retryable;
+      await sql`UPDATE credentials SET model_catalog_json='["retired","grok-4.6"]',health_status='ok' WHERE id=${credentialId}`;
+      await assert.rejects(preflightDeferredSemanticEvent(hubModel, "hub_decision", proposal("grok-4.6")), rejected);
+      await sql`UPDATE credentials SET model_catalog_fetched_at=now() WHERE id=${credentialId}`;
+      await sql`UPDATE projects SET config_json=config_json || '{"allow_model_catalog_passthrough":true}' WHERE id=${projectId}`;
+      coolDownModel(credentialId, "retired");
+      await assert.rejects(preflightDeferredSemanticEvent(hubModel, "hub_decision", proposal("retired")), rejected);
+      await preflightDeferredSemanticEvent(hubModel, "hub_decision", proposal("grok-4.6"));
+      await ingestEvent(hubModel, { v: 1, event_id: randomUUID(), type: "hub_decision", payload: proposal("grok-4.6") });
+      const [worker] = await sql`SELECT agent_snapshot_json->>'model' AS model FROM jobs WHERE parent_job_id=${hubModel}`;
+      assert.equal(worker.model, "grok-4.6");
     } finally {
       // The gate runs every Postgres integration step against one shared DB, and
       // dispatcher claims are global: 5 'running' hub Jobs left behind would

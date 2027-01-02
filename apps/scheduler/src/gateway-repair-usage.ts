@@ -59,14 +59,31 @@ function anthropicStartUsage(value: unknown): { valid: boolean; pendingOutput: b
   return { valid: usage(u, "anthropic") !== null, pendingOutput: false };
 }
 
+// 仅匹配有明确模型语义的错误。通用 404 以及「不存在或无权限」均不是下线证据。
+function missingModel(value: RecordValue | null, text: string, model: string): boolean {
+  const error = record(value?.error);
+  const message = typeof error?.message === "string" ? error.message.trim() : value ? "" : text.trim();
+  if ([error?.model, error?.model_id, value?.model].some(id => id != null && id !== model)) return false;
+  if (error?.message != null && typeof error.message !== "string") return false;
+  if (error && [error.type, error.code].some(code => typeof code === "string" && /auth|permission|forbidden|quota|rate_limit/i.test(code))) return false;
+  const magpie = `this magpie doesn't serve "${model}" now`;
+  if (message === magpie || message.startsWith(`${magpie};`)) return true;
+  if (error?.type === "not_found_error" && message === `model: ${model}`) return true;
+  if (error?.code !== "model_not_found" && error?.type !== "model_not_found") return false;
+  return !message || /^(?:the )?model (?:not found|does not exist)\.?$/i.test(message)
+    || message === `Model not found: ${model}` || message === `The model \`${model}\` does not exist.`
+    || message === `Model '${model}' not found`;
+}
+
 /** Strict protocol fixtures, never assistant/tool text or regex usage guesses.
  * null means unknown/incomplete, including unsupported protocols and size limits.
  */
-export function createRepairUsageScanner(path: string, isSse: boolean): {
+export function createRepairUsageScanner(path: string, isSse: boolean, requestModel?: string | null): {
   push: (chunk: Uint8Array | string) => void;
   finish: () => UsageBreakdown | null;
   hasCompletedResponse: () => boolean;
   queueReported: (status: number) => boolean;
+  modelNotFound: (status: number) => boolean;
   diagnostic: () => ReturnType<ReturnType<typeof createUsageShapeDiagnostic>["snapshot"]>;
 } {
   const normalized = path.replace(/^\//u, "");
@@ -80,9 +97,11 @@ export function createRepairUsageScanner(path: string, isSse: boolean): {
   // signal never proves acceptance, billing or retry authority.
   let firstEnvelope = true;
   let queueCode: number | null = null;
-  const inspectQueue = (value: RecordValue | null): void => {
+  let modelMissing = false;
+  const inspectError = (value: RecordValue | null, text: string): void => {
     if (!firstEnvelope) return;
     firstEnvelope = false;
+    if (requestModel) modelMissing = missingModel(value, text, requestModel);
     const error = record(value?.error);
     if (error?.type !== "WaitingInLine") return;
     if (error.code === "406" || error.code === 406) queueCode = 406;
@@ -123,7 +142,7 @@ export function createRepairUsageScanner(path: string, isSse: boolean): {
       return;
     }
     const value = parse(text);
-    inspectQueue(value);
+    inspectError(value, text);
     diagnostic.frame(value, name);
     if (!value) { fail("invalid_json"); return; }
     if (value.error !== undefined || name === "error") { fail("upstream_error"); return; }
@@ -223,7 +242,7 @@ export function createRepairUsageScanner(path: string, isSse: boolean): {
           if (buffer.trim() || data.length || eventName || !ended) fail("truncated");
         } else {
           const value = parse(buffer);
-          inspectQueue(value);
+          inspectError(value, buffer);
           diagnostic.frame(value, "");
           if (!value) fail("invalid_json");
           else if (value.error != null) fail("upstream_error");
@@ -242,6 +261,7 @@ export function createRepairUsageScanner(path: string, isSse: boolean): {
     },
     hasCompletedResponse: () => isSse && protocol === "responses" && ended && !failed && observed !== null,
     queueReported: status => finished && reason === "upstream_error" && queueCode === status,
+    modelNotFound: status => finished && status === 404 && modelMissing && (reason === "upstream_error" || reason === "invalid_json"),
     diagnostic: () => diagnostic.snapshot(reason, failed),
   };
 }

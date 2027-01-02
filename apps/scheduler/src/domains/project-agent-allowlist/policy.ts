@@ -5,7 +5,8 @@ import {
   type ModelDescriptor,
 } from "@deepsonar/shared-types";
 import { PROVIDER_CATALOG, compatibleAgentClisForCredential, credentialConcurrencyPolicy } from "../../credentials.js";
-import { resolvePersistedModelDescriptorCatalog } from "../provider-adapter/index.js";
+import { resolveCredentialSelectableModels, resolvePersistedModelDescriptorCatalog } from "../provider-adapter/index.js";
+import { catalogHealth, modelCoolingDown } from "../provider-adapter/model-catalog-health.js";
 
 export interface ProjectAgentAllowlist {
   /** Whether either optional allowlist has been explicitly configured. */
@@ -290,6 +291,9 @@ export function toHubProviderCatalogEntry(
   if (compatible.length === 0) return null;
   if (row.status !== "active") return null;
   const policy = credentialConcurrencyPolicy(row.public_metadata_json);
+  const enabled = asRecord(row.public_metadata_json).model_selection_mode === "allowlist"
+    ? new Set(resolveCredentialSelectableModels({ provider: row.provider, publicMetadata: row.public_metadata_json }))
+    : null;
   const models = resolvePersistedModelDescriptorCatalog({
     provider: row.provider,
     catalogJson: row.model_catalog_json,
@@ -297,8 +301,8 @@ export function toHubProviderCatalogEntry(
       ? row.model_catalog_fetched_at
       : `credential:${row.id}`,
     compatibleAgentClis: compatible,
-    healthStatus: row.health_status === "ok" ? "verified" : row.health_status === "error" ? "probe_failed" : undefined,
-  });
+    healthStatus: catalogHealth(row.health_status, row.model_catalog_fetched_at),
+  }).filter(model => (!enabled || enabled.has(model.model_id)) && !modelCoolingDown(row.id, model.model_id));
   const revision = typeof row.model_catalog_fetched_at === "string"
     ? row.model_catalog_fetched_at
     : models[0]?.catalog_revision ?? null;

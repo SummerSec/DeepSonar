@@ -49,6 +49,7 @@ import {
   wireProtocolToRouteStyle,
   ProviderCredentialResolveError,
 } from "../provider-adapter/index.js";
+import { catalogHealth } from "../provider-adapter/model-catalog-health.js";
 import { selectCredentialSnapshotModel } from "./credential-model.js";
 import type { ResolvedProviderCredential } from "../provider-adapter/resolve-credential.js";
 import { expandModules, resolveEffectiveModuleSelectors, type MissingModule } from "../../skill-sources.js";
@@ -705,6 +706,7 @@ async function resolveAgentSnapshotForJobUnchecked(
       upstreamModelId: snapshotUpstreamModel(providerSnapshot) ?? providerSnapshot.upstream_model,
       catalogJson: llm.model_catalog_json,
       catalogRevision: `credential:${String(llm.id)}`,
+      healthStatus: catalogHealth(llm.health_status, llm.model_catalog_fetched_at),
       contextWindow: providerSnapshot.context_window_tokens,
       modelBudget: providerSnapshot.model_budget,
       compatibleAgentClis: agentCli === "pi" || agentCli === "dsh"

@@ -293,6 +293,8 @@ export const config = {
     queryMaxBytes: usageLimit("DEEPSONAR_GRAPH_QUERY_MAX_BYTES", Number.MAX_SAFE_INTEGER),
   },
 
+  modelCatalogTtlMs: boundedInt("DEEPSONAR_MODEL_CATALOG_TTL_SEC", 1_800, 86_400) * 1000,
+
   /**
    * 凭据 model_catalog_json 非空时，Job 冻结前校验解析模型是否在目录内（#570）。
    * 设为 true 时关闭 fail-closed，供 alias 网关直通。#697 起 RoleConfig 字段不再授权；另见管理员项目 Agent allowlist。

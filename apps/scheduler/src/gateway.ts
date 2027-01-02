@@ -59,6 +59,8 @@ import { readMainTokenAllowance, readWorkloadTokenAllowance } from "./domains/ev
 import { admitGatewayRepair, repairEffectIntent, RepairTokenBudgetError } from "./domains/event-ingestion/repair-token-budget.js";
 import { formatUpstreamError, safeCallerRequestId, stableUpstreamCode } from "./gateway-upstream-error.js";
 import { createRepairUsageScanner } from "./gateway-repair-usage.js";
+import { coolDownModel } from "./domains/provider-adapter/model-catalog-health.js";
+import { refreshModelCatalog } from "./domains/credential/catalog-refresh.js";
 import {
   assertObservationalMemoryProvider,
   assertObservationalMemoryFrozenJobModel,
@@ -1829,7 +1831,7 @@ export function registerGateway(app: FastifyInstance): void {
       const status = upstream.statusCode ?? 502;
       if (status >= 500) inc("deepsonar_provider_errors_total", { provider: safeProvider });
       const isSse = String(upstream.headers["content-type"] ?? "").includes("text/event-stream");
-      const scanner = createRepairUsageScanner(upstreamPath, isSse);
+      const scanner = createRepairUsageScanner(upstreamPath, isSse, status === 404 && req.method === "POST" ? requestModel : null);
       const hasEntity = req.method !== "HEAD" && status !== 204 && status !== 304;
       const compressed = hasEntity && Boolean(upstream.headers["content-encoding"] && upstream.headers["content-encoding"] !== "identity");
       const observation: Buffer[] = []; let observationBytes = 0;
@@ -1907,6 +1909,10 @@ export function registerGateway(app: FastifyInstance): void {
       responseGuard?.destroy();
       const trusted = scanner.finish();
       const queueReported = !interrupted && scanner.queueReported(status);
+      if (!interrupted && requestModel && scanner.modelNotFound(status)) {
+        coolDownModel(String(jt.credential_id), requestModel);
+        void refreshModelCatalog(String(jt.credential_id), String(jt.project_id), "model_not_found");
+      }
       if (status >= 400) {
         const code = queueReported ? "gateway_upstream_queue_reported" : stableUpstreamCode(status);
         if (code) {

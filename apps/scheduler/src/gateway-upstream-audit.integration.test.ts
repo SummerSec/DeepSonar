@@ -11,7 +11,7 @@ const databaseUrl = process.env.TEST_DATABASE_URL;
 const marker = "synthetic-upstream-body-marker";
 
 test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属与字节语义",
-  { skip: !databaseUrl, timeout: 120_000 }, async () => {
+  { skip: !databaseUrl, timeout: 120_000 }, async (t) => {
   const adminUrl = new URL(databaseUrl!); adminUrl.pathname = "/postgres";
   const admin = postgres(adminUrl.toString(), { max: 1 });
   const name = `gateway_upstream_audit_${randomUUID().replaceAll("-", "")}`;
@@ -34,11 +34,23 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     const app = Fastify();
     let queueBody: Record<string, unknown> | null = null;
     let calls = 0;
+    let rejection: { status: number; body: string } | "disconnect" | null = null;
+    let discoveries = 0;
     let mode: "plain" | "text" | "gzip" | "truncate" | "sse_upstream_error" | "sse_truncated" | "sse_invalid_json" | "sse_complete" = "plain";
     let streamTail = "";
     const upstream = http.createServer((req, res) => {
       req.resume();
       calls++;
+      if (req.url === "/v1/models") {
+        discoveries++;
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "main-model" }, { id: "peer" }] }));
+        return;
+      }
+      if (rejection === "disconnect") { req.socket.destroy(); return; }
+      if (rejection) {
+        res.writeHead(rejection.status, { "content-type": "application/json" }).end(rejection.body);
+        return;
+      }
       if (queueBody) {
         res.writeHead(406, { "content-type": "application/json" }).end(JSON.stringify(queueBody));
         return;
@@ -514,6 +526,59 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     assert.equal(crowdedConflictDiag?.match_status, "unknown", "同一目标跨超 20 条无关审计存在两条冲突记录时必须判 unknown");
     assert.equal(crowdedConflictDiag?.gateway_reason, "unknown");
     assert.equal(crowdedConflictDiag?.unmatched_reason, "ambiguous_gateway_diagnostic");
+
+    await t.test("#2199 真实网关只冷却当前来源的缺失模型，不改写请求、绑定或同名模型", async (t) => {
+      const { listHubProviderCatalog } = await import("./domains/project-agent-allowlist/index.js");
+      const { resolveAgentSnapshotForJob } = await import("./domains/role-runtime-snapshot/application.js");
+      const other = randomUUID();
+      await sql`INSERT INTO credentials(id,name,kind,provider,ciphertext,nonce,auth_tag,fingerprint,last4,public_metadata_json,settings_config_json)
+        SELECT ${other},'second','llm_provider',provider,ciphertext,nonce,auth_tag,'second',last4,public_metadata_json,settings_config_json
+        FROM credentials WHERE id=${credentialId}`;
+      await sql`UPDATE credentials SET model_catalog_json='["main-model","peer"]', model_catalog_fetched_at=now() - interval '1 minute', health_status='ok'
+        WHERE id IN (${credentialId}, ${other})`;
+      const list = async (id: string) => (await listHubProviderCatalog(sql, projectId))
+        .find(entry => entry.credential_id === id)?.models.map(model => model.model_id);
+      await sql`UPDATE projects SET config_json=${sql.json({ enabled_credential_ids: [credentialId, other],
+        default_credential_id: credentialId, allow_model_catalog_passthrough: true })} WHERE id=${projectId}`;
+      const resolve = (existingCredentialId?: string) => resolveAgentSnapshotForJob(undefined, projectId, "audit", {
+        provider: "openai", modelRef: "main-model", agentCli: "pi", existingCredentialId,
+      });
+      const missing = JSON.stringify({ error: { message: `this magpie doesn't serve "main-model" now; ${marker}` } });
+      const job = await createJob();
+      for (const [status, body] of [[404, '{"error":{"message":"Not Found"}}'], [403, missing], [429, missing], [503, missing]] as const) {
+        rejection = { status, body };
+        assert.equal((await send(job.id, randomUUID())).statusCode, status);
+        assert.deepEqual(await list(credentialId), ["main-model", "peer"]);
+      }
+      rejection = "disconnect";
+      assert.equal((await send((await createJob()).id, randomUUID())).statusCode, 502);
+      assert.deepEqual(await list(credentialId), ["main-model", "peer"]);
+      assert.equal(discoveries, 0);
+      const now = Date.now();
+      const clock = t.mock.method(Date, "now", () => now);
+      rejection = { status: 404, body: missing };
+      for (let i = 0; i < 2; i++) {
+        const response = await send(job.id, randomUUID());
+        assert.equal(response.statusCode, 404);
+        assert.equal(response.body, missing);
+        assert.deepEqual(await list(credentialId), ["peer"]);
+      }
+      assert.deepEqual(await list(other), ["main-model", "peer"]);
+      assert.equal((await resolve()).credential_id, other);
+      await assert.rejects(resolve(credentialId), { code: "provider_credential_health_unavailable" });
+      await t.waitFor(async () => {
+        const [audit] = await sql`SELECT result FROM audit_logs WHERE resource_id=${credentialId} AND action='credential.models_discover'`;
+        assert.equal(audit?.result, "ok");
+      });
+      assert.equal(discoveries, 1);
+      assert.deepEqual(await list(credentialId), ["peer"], "目录仍包含该模型，不能提前解除冷却");
+      const [row] = await sql`SELECT model_catalog_json,health_status FROM credentials WHERE id=${credentialId}`;
+      assert.equal(row.health_status, "ok");
+      assert.deepEqual(credentials.normalizeModelCatalog(row.model_catalog_json), ["main-model", "peer"]);
+      clock.mock.mockImplementation(() => now + 5 * 60_000);
+      assert.deepEqual(await list(credentialId), ["main-model", "peer"]);
+      assert.equal((await resolve(credentialId)).credential_id, credentialId);
+    });
   } finally {
     await close();
     await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);

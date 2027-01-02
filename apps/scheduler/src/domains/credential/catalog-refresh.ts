@@ -1,0 +1,55 @@
+import { recordSystemAudit } from "../../audit.js";
+import { discoverModelCatalog } from "../../credential-test.js";
+import { sql } from "../../db.js";
+import { parseProjectAgentAllowlist, toHubProviderCatalogEntry } from "../project-agent-allowlist/policy.js";
+import { catalogHealth } from "../provider-adapter/model-catalog-health.js";
+
+type RefreshSource = Parameters<typeof discoverModelCatalog>[0] & {
+  id: string;
+  name: string;
+  status: string;
+  health_status: string;
+  model_catalog_fetched_at: Date | null;
+  config_json: unknown;
+  revision: string;
+};
+
+const nextRefresh = new Map<string, number>();
+const debounceMs = 60_000;
+
+export function needsCatalogRefresh(source: { health_status: string | null; model_catalog_fetched_at: unknown }): boolean {
+  return source.health_status === "ok" && source.model_catalog_fetched_at != null
+    && catalogHealth(source.health_status, source.model_catalog_fetched_at) === "stale";
+}
+
+// 独立查询，不持有 Hub 提案事务的连接或行锁等待上游。
+export async function refreshModelCatalog(id: string, projectId: string, reason: "stale" | "model_not_found"): Promise<void> {
+  if ((nextRefresh.get(id) ?? 0) > Date.now()) return;
+  nextRefresh.set(id, Infinity);
+  let errorCode: string | null = "MODEL_DISCOVERY_FAILED";
+  try {
+    const [source] = await sql<RefreshSource[]>`
+      SELECT c.*, c.xmin::text AS revision, p.config_json FROM credentials c JOIN projects p ON p.id=${projectId}
+      WHERE c.id=${id} AND c.kind='llm_provider' AND c.status='active'
+        AND (c.project_id IS NULL OR c.project_id=p.id)`;
+    if (!source || !toHubProviderCatalogEntry(source, parseProjectAgentAllowlist(source.config_json))) return;
+    if (reason === "stale" && !needsCatalogRefresh(source)) return;
+    const result = await discoverModelCatalog(source);
+    if (result.available && result.fetched_at && result.model_descriptors.length) {
+      // 只更新目录。轮换、编辑或人工发现后的旧响应不得覆盖新值。
+      const updated = await sql`UPDATE credentials SET model_catalog_json=${sql.json(result.model_descriptors)},
+        model_catalog_fetched_at=${result.fetched_at} WHERE id=${id} AND xmin::text=${source.revision}`;
+      errorCode = updated.count ? null : "CREDENTIAL_CHANGED";
+    }
+  } catch {
+    // 自动发现失败不改变连接状态，不记录上游正文或凭据。
+  } finally {
+    const until = Date.now() + debounceMs;
+    nextRefresh.set(id, until);
+    setTimeout(() => {
+      if (nextRefresh.get(id) === until) nextRefresh.delete(id);
+    }, debounceMs).unref();
+  }
+  await recordSystemAudit({ action: "credential.models_discover", projectId, resourceType: "credential", resourceId: id,
+    result: errorCode ? "error" : "ok", errorCode, after: { reason } });
+}

@@ -5,6 +5,7 @@ import { resolveCredentialModelRef, type ResolvedProviderCredential } from "../p
 import { descriptorsWithClientBudgets, resolveModelTokenBudget } from "../provider-adapter/model-budget.js";
 import { resolveModelDescriptorCatalog, selectModelsForRequirements } from "../provider-adapter/descriptors.js";
 import { admitModelAgainstCatalog } from "../provider-adapter/model-catalog-admit.js";
+import { catalogHealth, modelCoolingDown } from "../provider-adapter/model-catalog-health.js";
 import { resolveCredentialSelectableModels } from "../provider-adapter/unified-gateway.js";
 
 /** Structured fail-closed when model is outside eligible catalog SSOT (#632). */
@@ -62,14 +63,14 @@ export function selectCredentialSnapshotModel(input: {
   const settingsConfig = credential.settings_config_json;
   const requestedModelRef = input.explicitModelRef;
   let selectedModel = input.modelRef ?? null;
-  const configuredModelIds = resolveCredentialSelectableModels({
-    provider: String(credential.provider ?? ""),
+  const account = {
+    provider: credential.provider,
     agentCli: credential.agent_cli,
     effectiveAgentCli: agentCli,
     publicMetadata: credential.public_metadata_json,
     settingsConfig,
-    modelCatalog: credential.model_catalog_json,
-  });
+  };
+  const configuredModelIds = resolveCredentialSelectableModels({ ...account, modelCatalog: credential.model_catalog_json });
   const hasNativeSettings = settingsConfig && typeof settingsConfig === "object" && !Array.isArray(settingsConfig)
     && Object.keys(settingsConfig as Record<string, unknown>).length > 0;
   const normalizeRef = (ref: string): string | null => {
@@ -127,7 +128,16 @@ export function selectCredentialSnapshotModel(input: {
     allow_unverified: requirementsRecord.allow_unverified === true,
     allow_passthrough: allowPassthrough || requirementsRecord.allow_passthrough === true,
   } as never;
-  const eligible = selectModelsForRequirements(catalog, normalizedRequirements);
+  // 账号显式配置独立于发现缓存。只有依赖发现结果的模型才受其新鲜度限制。
+  const health = catalogHealth(credential.health_status, credential.model_catalog_fetched_at);
+  if (health !== "verified" && (requestedModelRef || requirements)) {
+    const declared = new Set(resolveCredentialSelectableModels(account));
+    for (const model of catalog) {
+      if (!declared.has(model.model_id)) model.health_status = health;
+    }
+  }
+  const eligible = selectModelsForRequirements(catalog, normalizedRequirements)
+    .filter(model => !modelCoolingDown(credential.id, model.model_id));
   const eligibleIds = new Set(eligible.map((row) => row.model_id));
   const isEligibleModelRef = (ref: string) => {
     const id = normalizeRef(ref);

@@ -10,7 +10,7 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
-  test("/test and /models never overwrite concurrent PATCH or rotate", async () => {
+  test("/test and /models never overwrite concurrent PATCH or rotate", async (t) => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     const admin = postgres(adminUrl.toString(), { max: 1 });
@@ -128,6 +128,70 @@ if (!testDatabaseUrl) {
           await runStaleWrite(endpoint, mutation);
         }
       }
+
+      await t.test("#2199 过期目录异步合并刷新，失败退避，过时的响应不能覆盖新目录", { timeout: 15_000 }, async (t) => {
+        const { listHubProviderCatalog } = await import("./domains/project-agent-allowlist/catalog.js");
+        const projectId = randomUUID();
+        const id = await createCredential("selected"), excluded = await createCredential("excluded");
+        await sql`INSERT INTO projects(id,name,config_json) VALUES (${projectId},'目录刷新',${sql.json({ enabled_credential_ids: [id] })})`;
+        await sql`UPDATE credentials SET model_catalog_json='["previous"]',model_catalog_fetched_at=now()-interval '2 days',health_status='ok'
+          WHERE id IN (${id},${excluded})`;
+        const now = Date.now();
+        let elapsed = 0;
+        t.mock.method(Date, "now", () => now + elapsed);
+        let count = 0;
+        let release!: () => void;
+        const blocked = new Promise<void>(resolve => { release = resolve; });
+        globalThis.fetch = async () => {
+          count++;
+          if (count === 1) { await blocked; return new Response(null, { status: 429 }); }
+          if (count === 2) throw new TypeError("合成网络故障");
+          return Response.json({ data: [{ id: "current" }] });
+        };
+        const read = async () => (await listHubProviderCatalog(sql, projectId))[0].models[0];
+        const completed = (expected: number) => t.waitFor(async () => {
+          const rows = await sql`SELECT id FROM audit_logs WHERE action='credential.models_discover' AND resource_id=${id}`;
+          assert.equal(rows.length, expected);
+        });
+        const getCatalog = async () => (await app.inject({ method: "GET", url: `/credentials/${id}/models` })).json();
+        const before = await getCatalog();
+        assert.equal(before.catalog_health_status, "stale");
+        assert.equal(before.connection_health.status, "ok");
+        assert.equal(before.model_descriptors[0].health_status, "stale");
+        assert.equal(count, 0);
+        const results = await Promise.all(Array.from({ length: 8 }, read));
+        assert.ok(results.every(row => row.health_status === "stale" && row.model_id === "previous"));
+        await t.waitFor(() => assert.equal(count, 1));
+        release();
+        await completed(1);
+        assert.equal((await read()).health_status, "stale");
+        assert.equal(count, 1);
+        elapsed += 60_000;
+        assert.equal((await read()).model_id, "previous");
+        await completed(2);
+        elapsed += 60_000;
+        assert.equal((await read()).model_id, "previous");
+        await completed(3);
+        assert.equal((await read()).model_id, "current");
+        assert.equal((await read()).health_status, "verified");
+        assert.equal(count, 3);
+        const [unchanged] = await sql`SELECT model_catalog_json,health_status FROM credentials WHERE id=${excluded}`;
+        assert.deepEqual(unchanged.model_catalog_json, ["previous"]);
+        assert.equal(unchanged.health_status, "ok");
+
+        elapsed += 2 * 60 * 60_000;
+        const pending = new Promise<void>(resolve => { release = resolve; });
+        globalThis.fetch = async () => { count++; await pending; return Response.json({ data: [{ id: "late" }] }); };
+        assert.equal((await read()).health_status, "stale");
+        await t.waitFor(() => assert.equal(count, 4));
+        await sql`UPDATE credentials SET model_catalog_json='["manual"]',model_catalog_fetched_at=now() WHERE id=${id}`;
+        release();
+        await completed(4);
+        const [saved] = await sql`SELECT model_catalog_json FROM credentials WHERE id=${id}`;
+        assert.deepEqual(saved.model_catalog_json, ["manual"]);
+        await sql`UPDATE credentials SET health_status='error' WHERE id=${id}`;
+        assert.equal((await getCatalog()).catalog_health_status, "probe_failed");
+      });
     } finally {
       globalThis.fetch = originalFetch;
       if (closeApp) await closeApp().catch(() => undefined);

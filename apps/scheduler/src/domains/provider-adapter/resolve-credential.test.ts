@@ -4,6 +4,7 @@ import {
   ProviderCredentialResolveError,
   resolveProviderCredentialForJob,
 } from "./resolve-credential.js";
+import { selectCredentialSnapshotModel } from "../role-runtime-snapshot/credential-model.js";
 import { parseProjectAgentAllowlist } from "../project-agent-allowlist/policy.js";
 
 const CRED_A = "11111111-1111-4111-8111-111111111111";
@@ -56,6 +57,23 @@ const baseRow = (id: string, provider = "anthropic") => ({
   model_catalog_json: ["claude-sonnet-4"],
   model_catalog_fetched_at: null,
   health_status: "ok",
+});
+
+test("#2199 过期发现结果不能为显式选模背书，也不能改写账号的固定模型", () => {
+  const credential = { ...baseRow(CRED_A, "gateway"), settings_config_json: {},
+    public_metadata_json: { model_selection_mode: "all_discovered", default_model: "pinned" },
+    model_catalog_json: ["group/retired", "pinned"], model_catalog_fetched_at: new Date(0) };
+  const selection = { credential, modelRef: "group/retired", explicitModelRef: "group/retired" };
+  assert.throws(() => selectCredentialSnapshotModel(selection), { name: "ModelCatalogMismatchError" });
+  assert.equal(selectCredentialSnapshotModel({ ...selection, modelRequirements: { allow_unverified: true } }), "group/retired");
+  assert.equal(selectCredentialSnapshotModel({ credential, modelRef: "pinned" }), "pinned");
+});
+
+test("#2199 刷新后已绑定账号不再提供原模型，恢复不得转到另一个账号", async () => {
+  const rows = [CRED_A, CRED_B].map(id => ({ ...baseRow(id, "gateway"), settings_config_json: {},
+    model_catalog_json: id === CRED_A ? ["other"] : ["original"] }));
+  await assert.rejects(resolveProviderCredentialForJob({ db: dbWith(rows), projectId: "project-1", agentCli: "pi",
+    modelRef: "original", allowlist: allowlist({}), existingCredentialId: CRED_A }), { code: "provider_credential_no_match" });
 });
 
 test("#690 resolve: unique match returns credential", async () => {

@@ -10,6 +10,7 @@ import type { ProjectAgentAllowlist } from "../project-agent-allowlist/policy.js
 import { readCredentialCapacities, type CredentialCapacity } from "./credential-capacity.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import { bareUpstreamModelId, ModelCatalogMismatchError } from "../../provider-effective-model.js";
+import { modelCoolingDown } from "./model-catalog-health.js";
 import { resolveCredentialSelectableModels } from "./unified-gateway.js";
 
 export type ResolveProviderCredentialInput = {
@@ -329,14 +330,16 @@ export async function resolveProviderCredentialForJob(
     }
     return false;
   });
-  if (pool.length === 0) {
+  const bound = protocolCompatible.find(row => row.id === input.existingCredentialId);
+  const lostBoundModel = modelNeed && bound && !pool.includes(bound);
+  if (pool.length === 0 || lostBoundModel) {
     throwResolve("provider_credential_no_match", {
-      message: "项目授权目录内没有满足模型要求的 Provider 凭据",
+      message: lostBoundModel ? "原绑定账号不再提供该模型，请修正模型选择" : "项目授权目录内没有满足模型要求的 Provider 凭据",
       path: "model_ref",
       expected: {
         kind: "project_authorized_model",
         model_ref: modelNeed,
-        sample: [...new Set(protocolCompatible.flatMap((row) => {
+        sample: [...new Set((bound ? [bound] : protocolCompatible).flatMap((row) => {
           const sampleClis = explicitCli
             ? (isCurrentAgentCli(explicitCli) ? [explicitCli] : [])
             : enabledCompatibleClisForRow(row);
@@ -470,6 +473,17 @@ export async function resolveProviderCredentialForJob(
   let selectable = pool;
   if (existing) selectable = [existing];
   else if (!homogeneous && preferred) selectable = [preferred];
+  // 先限定冻结身份和同模型授权池，再排除冷却项。不得借冷却切换模型或越过强绑定。
+  const cooling = new Set(selectable.filter(row => {
+    const model = models.get(row.id);
+    return model && modelCoolingDown(row.id, model);
+  }).map(row => row.id));
+  selectable = selectable.filter(row => !cooling.has(row.id));
+  if (!selectable.length) throwResolve("provider_credential_health_unavailable", {
+    message: "上游已明确拒绝该模型。请重新查询可用模型后再提交，或等待冷却结束。",
+    path: "model_ref", expected: { kind: "available_provider_model" }, observed: { unavailable_count: cooling.size },
+    next_action: "list_available_providers_and_resubmit", category: "model_correctable",
+  });
   const select = (row: ResolvedProviderCredential, reason: CredentialSelection["reason"]): ResolvedProviderCredential => ({
     ...row,
     resolved_agent_cli: resolveCliForRow(row) ?? undefined,
@@ -479,7 +493,7 @@ export async function resolveProviderCredentialForJob(
       candidates: beforeHealth.map(candidate => ({ credential_id: candidate.id, health: candidate.health_status,
         health_error_category: candidate.health_error_category ?? null,
         skipped: credentialHealthUnavailable(candidate) ? "health_error"
-          : modelErrors.has(candidate.id) ? "model_incompatible"
+          : modelErrors.has(candidate.id) || cooling.has(candidate.id) ? "model_incompatible"
           : !selectable.some(allowed => allowed.id === candidate.id) ? "identity_not_selected"
           : capacities.get(candidate.id)?.blocked_by.length ? "at_capacity" : null,
         capacity: capacities.get(candidate.id) ?? null })),

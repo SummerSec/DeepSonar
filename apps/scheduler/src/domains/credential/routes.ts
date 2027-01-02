@@ -62,6 +62,7 @@ import {
   resolveModelDescriptorCatalog,
   resolvePersistedModelDescriptorCatalog,
 } from "../provider-adapter/index.js";
+import { catalogHealth as modelCatalogHealth } from "../provider-adapter/model-catalog-health.js";
 import { sql } from "../../db.js";
 import { credentialProjectReferences, lockCredentialProjectReferences } from "../../credential-project-references.js";
 import { RESUMABLE_JOB_STATUSES } from "../job-lifecycle/transition-policy.js";
@@ -174,7 +175,7 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
         ? row.model_catalog_fetched_at
         : `credential:${String(row.id ?? "unknown")}`,
       compatibleAgentClis: adapter?.cli_compatibility.filter((item) => item.compatible).map((item) => item.agent_cli),
-      healthStatus: healthStatus === "ok" ? "verified" : healthStatus === "error" ? "probe_failed" : undefined,
+      healthStatus: modelCatalogHealth(healthStatus, row.model_catalog_fetched_at),
     });
     const healthErrorCategory = typeof row.health_error_category === "string" ? row.health_error_category : null;
     const healthDetail = safeHealthDetail(row.health_detail);
@@ -1127,11 +1128,7 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: UNKNOWN_PROVIDER_ERROR });
     }
     const connectionHealth = cred.health_status === "ok" || cred.health_status === "error" ? cred.health_status : "unknown";
-    const catalogHealth =
-      connectionHealth === "ok" ? "verified"
-        : connectionHealth === "error" ? "probe_failed"
-          : cred.model_catalog_fetched_at ? "stale"
-            : "unsupported";
+    const catalogHealth = modelCatalogHealth(connectionHealth, cred.model_catalog_fetched_at);
     const models = normalizeModelCatalog(cred.model_catalog_json);
     const catalogRevision = typeof cred.model_catalog_fetched_at === "string"
       ? cred.model_catalog_fetched_at

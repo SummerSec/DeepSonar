@@ -24,6 +24,7 @@ import {
   SubmitPlanPayload,
   SubmitPlanResultPayload,
   allowedPlatformTools,
+  isCurrentAgentCli,
   type PlatformToolName,
   type SharedAssetIsolationMode,
   type VerificationEvidence,
@@ -99,6 +100,7 @@ import { resolveReportCitations, type ReportAssetCitation } from "../../report-c
 import { resolveReportOpenUI } from "../../report-openui.js";
 import { validateCompletionRecoveryDecision, applyCompletionRecoveryDecision } from "../job-attempt/recovery.js";
 import { selectModelsForRequirements } from "../provider-adapter/index.js";
+import { modelCoolingDown } from "../provider-adapter/model-catalog-health.js";
 import { findCompletionProhibition } from "../../prompt-completion-conflict.js";
 import { computeHubDecisionRevision, type HubDecisionRevisionLookup } from "../hub-orchestration/decision-revision.js";
 
@@ -714,7 +716,7 @@ export function createEventIngestionSideEffectApplication(
     const agentCliCatalog = await listHubAgentCliCatalog(tx as never, job.project_id as string);
     const allowedAgentClis = agentCliCatalog.map((entry) => entry.agent_cli);
     const allowedAgentCliSet = new Set<string>(allowedAgentClis);
-    const providerCatalog = await listHubProviderCatalog(tx as never, job.project_id as string);
+    const providerCatalog = await listHubProviderCatalog(tx, job.project_id as string);
     const allowedProviders = [...new Set(providerCatalog.map((entry) => entry.provider))];
     const allowedProviderSet = new Set(allowedProviders);
     const providersByName = new Map<string, typeof providerCatalog>();
@@ -751,12 +753,11 @@ export function createEventIngestionSideEffectApplication(
         const providerEntries = intentProvider
           ? (providersByName.get(intentProvider) ?? [])
           : providerCatalog.filter((entry) => entry.is_default);
-        const provider = providerEntries[0];
         const requirements = intent.model_requirements && typeof intent.model_requirements === "object"
           ? intent.model_requirements as Record<string, unknown>
           : {};
         const normalizedRequirements = {
-          agent_cli: intentCli ?? undefined,
+          agent_cli: isCurrentAgentCli(intentCli) ? intentCli : undefined,
           min_context_window: typeof requirements.min_context_window === "number"
             ? requirements.min_context_window
             : typeof requirements.context_window_tokens === "number" ? requirements.context_window_tokens : undefined,
@@ -771,14 +772,18 @@ export function createEventIngestionSideEffectApplication(
             ? requirements.max_output_cost_per_1m_usd
             : typeof requirements.max_output_cost_per_million === "number" ? requirements.max_output_cost_per_million : undefined,
           allow_unverified: requirements.allow_unverified === true,
-          allow_passthrough: provider?.passthrough_allowed === true || requirements.allow_passthrough === true,
         };
-        const selected = provider
-          ? selectModelsForRequirements(provider.models, normalizedRequirements as never)
-              .some((model) => intent.model_ref ? model.model_id === intent.model_ref : true)
-          : false;
-        if (!provider || (!selected && provider.passthrough_allowed !== true)) {
-          throw invalidModel(`intents.${index}.model_ref`, provider?.models.map((entry) => entry.model_id));
+        const eligible = new Set<string>();
+        let passthrough = false;
+        for (const provider of providerEntries) {
+          if (intentCli && !provider.compatible_agent_clis.some(cli => cli === intentCli)) continue;
+          if (provider.passthrough_allowed && (!intent.model_ref || !modelCoolingDown(provider.credential_id, intent.model_ref))) {
+            passthrough = true;
+          }
+          for (const model of selectModelsForRequirements(provider.models, normalizedRequirements)) eligible.add(model.model_id);
+        }
+        if (!passthrough && !(intent.model_ref ? eligible.has(intent.model_ref) : eligible.size)) {
+          throw invalidModel(`intents.${index}.model_ref`, [...eligible]);
         }
       }
       const intentCliCaps = Array.isArray(intent.cli_capability_ids)

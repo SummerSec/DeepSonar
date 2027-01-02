@@ -67,7 +67,7 @@ test("GET /credentials/:id/models returns catalog_health_status distinct from co
   const route = routes.slice(start, end > start ? end : undefined);
   assert.match(route, /catalog_health_status/);
   assert.match(route, /connection_health/);
-  assert.match(route, /probe_failed/);
+  assert.match(route, /modelCatalogHealth\(connectionHealth, cred\.model_catalog_fetched_at\)/);
   assert.match(route, /healthStatus: catalogHealth/);
   assert.doesNotMatch(route, /state: "verified"/);
 });

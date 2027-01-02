@@ -265,6 +265,34 @@ test("#1082 diagnostics contain only fixed shapes, bounded counts and a non-cont
   assert.ok(Buffer.byteLength(JSON.stringify(long)) <= 2048);
 });
 
+test("#2199 只接受当前推理模型明确不存在的 404，不从路径或权限错误推断下线", () => {
+  const model = "group/sample";
+  const missing = `this magpie doesn't serve "${model}" now; pick a model it does`;
+  const detect = (status: number, body: string, path = "/v1/responses") => {
+    const scanner = createRepairUsageScanner(path, false, model);
+    for (const char of body) scanner.push(char);
+    scanner.finish();
+    assert.doesNotMatch(JSON.stringify(scanner.diagnostic()), /magpie|group\/sample/);
+    return scanner.modelNotFound(status);
+  };
+  const envelope = (error: object) => JSON.stringify({ error });
+  for (const body of [missing, envelope({ message: missing }), envelope({ code: "model_not_found" }),
+    envelope({ code: "model_not_found", message: `Model not found: ${model}` }),
+    envelope({ type: "not_found_error", message: `model: ${model}` })]) {
+    assert.equal(detect(404, body), true);
+    for (const status of [200, 401, 403, 429, 500]) assert.equal(detect(status, body), false);
+    assert.equal(detect(404, body, "/v1/models"), false);
+  }
+  for (const body of ["Not Found", "<html>404</html>", envelope({ type: "not_found_error", message: "Unknown endpoint" }),
+    envelope({ message: missing.replace(model, "group/other") }), envelope({ code: "model_not_found", model: "other" }),
+    envelope({ code: "model_not_found", model_id: "other" }), envelope({ code: "model_not_found", message: { reason: "auth" } }),
+    envelope({ code: "model_not_found", message: `The model ${model} does not exist or you do not have access to it.` }),
+    envelope({ type: "permission_error", message: missing }), envelope({ message: "model unavailable" }),
+    envelope({ code: "model_not_found" }).slice(0, -1), JSON.stringify({ text: missing })]) {
+    assert.equal(detect(404, body), false, body);
+  }
+});
+
 test("#1665 queue hints require the first structured error and a matching gateway status", () => {
   const queue = { type: "WaitingInLine", code: "406", message: "synthetic-private" };
   for (const [body, status, sse, expected] of [

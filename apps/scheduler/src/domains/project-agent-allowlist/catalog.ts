@@ -1,3 +1,5 @@
+import type { SqlExecutor } from "../../db-types.js";
+import { needsCatalogRefresh, refreshModelCatalog } from "../credential/catalog-refresh.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import {
   parseProjectAgentAllowlist,
@@ -8,7 +10,7 @@ import {
   type ProjectAgentAllowlist,
 } from "./policy.js";
 
-type SqlLike = RoleRuntimeSnapshotTransaction;
+type SqlLike = RoleRuntimeSnapshotTransaction | SqlExecutor;
 
 /** Read optional restrictions without turning the visible catalog into stored authorization. */
 export async function ensureProjectAgentAllowlist(
@@ -59,7 +61,9 @@ export async function listHubProviderCatalog(
   const entries: HubProviderCatalogEntry[] = [];
   for (const row of rows) {
     const entry = toHubProviderCatalogEntry(row, allowlist);
-    if (entry) entries.push(entry);
+    if (!entry) continue;
+    entries.push(entry);
+    if (needsCatalogRefresh(row)) void refreshModelCatalog(row.id, projectId, "stale");
   }
   return entries;
 }

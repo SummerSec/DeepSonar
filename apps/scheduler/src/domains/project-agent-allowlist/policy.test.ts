@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { config } from "../../config.js";
+import { selectModelsForRequirements } from "../provider-adapter/descriptors.js";
 import {
   applyProjectAgentAllowlistPatch,
   assertAgentCliAllowlisted,
@@ -163,6 +165,29 @@ test("Hub catalog: CLI 与 Provider 条目含缺省标记与并发摘要", () =>
   );
 });
 
+
+test("#2199 目录在有效期边界降为 stale，连接成功不能续期", (t) => {
+  const now = Date.parse("2026-12-31T12:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  const boundary = now - config.modelCatalogTtlMs;
+  const row = {
+    id: "source", name: "合成账号", provider: "gateway", status: "active", health_status: "ok",
+    model_catalog_json: ["group/sample"],
+  };
+  const policy = parseProjectAgentAllowlist({});
+  const fresh = toHubProviderCatalogEntry({ ...row, model_catalog_fetched_at: new Date(boundary + 1) }, policy)!;
+  assert.equal(fresh.models[0].health_status, "verified");
+  const restricted = toHubProviderCatalogEntry({ ...row, model_catalog_fetched_at: new Date(now),
+    public_metadata_json: { model_selection_mode: "allowlist", enabled_models: ["permitted"] },
+    model_catalog_json: ["group/sample", "permitted"] }, policy);
+  assert.deepEqual(restricted?.models.map(model => model.model_id), ["permitted"]);
+  for (const stamp of [new Date(boundary), new Date(boundary - 1).toISOString(), null, "invalid"]) {
+    const entry = toHubProviderCatalogEntry({ ...row, model_catalog_json: fresh.models, model_catalog_fetched_at: stamp }, policy)!;
+    assert.equal(entry.models[0].health_status, "stale");
+    assert.deepEqual(selectModelsForRequirements(entry.models, {}), []);
+  }
+  assert.equal(toHubProviderCatalogEntry({ ...row, health_status: "error", model_catalog_fetched_at: new Date(boundary) }, policy)?.models[0].health_status, "probe_failed");
+});
 
 test("provider catalog keeps multi-CLI protocol capability without leaking onto credential pin", () => {
   assert.deepEqual(compatibleAgentClisForProvider("anthropic"), ["pi", "dsh"]);
