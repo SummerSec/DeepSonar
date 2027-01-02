@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -8,7 +8,7 @@ import { ReportContent, ReportDownloads } from "./ReportContent";
 import { finalizeTaskReportMarkdown, type ReportInput } from "../../../scheduler/src/report.js";
 import { projectTaskOutcomeReport } from "../../../scheduler/src/task-outcome-report.js";
 import { projectPlanGaps, withPlanGapReport } from "../../../scheduler/src/domains/plan-protocol/gap-projection.js";
-import { outcomeSarifProperties } from "../../../scheduler/src/report-outcome-projection.js";
+import { contractedReport, emptyAuditReport, reportMetadata as metadata } from "../../test/report-projection.fixture.js";
 import { extractMarkdownHeadings } from "./interactions/ScrollSpyToc";
 
 function setupDom() {
@@ -49,16 +49,20 @@ function reportInput(): ReportInput {
 
 const interactiveReport = 'root = ReportDocument("快照交互报告", "本次报告", "high", "需要核对记录。", [metrics])\nmetrics = MetricGrid([{label: "待核对记录", value: "1", tone: "neutral"}])';
 
-function metadata(input: ReportInput) {
-  return {
-    id: "r2097", status: "succeeded", report_job_id: "job", input_uri: "reports/c/v1/report-input.json",
-    summary_json: { generated_at: "2027-01-01T00:00:00Z", asset_citations_recorded: true, task_outcome: outcomeSarifProperties(input.task_outcome) },
-  } as const;
+function captureClipboard(t: TestContext) {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  let copied = "";
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied = text; } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  });
+  return () => copied;
 }
 
-test("#2097 任务报告原位展开两类数据，完整原文与下载字节不变", async (t) => {
-  const input = reportInput();
-  const { markdown } = finalizeTaskReportMarkdown(input, "");
+test("#2097 带契约和计划的任务报告原位展开两类数据，完整原文与下载字节不变", async (t) => {
+  const { input, markdown, report } = contractedReport();
+  const copied = captureClipboard(t);
   const { rootEl, cleanup } = setupDom();
   const root = createRoot(rootEl);
   const reads: string[] = [];
@@ -71,14 +75,16 @@ test("#2097 任务报告原位展开两类数据，完整原文与下载字节�
   const click = t.mock.method(window.HTMLAnchorElement.prototype, "click", () => {});
   try {
     await act(async () => {
-      root.render(<><ReportContent reportId="r2097" reportKind="task_report" taskReport={metadata(input)} /><ReportDownloads reportId="r2097" /></>);
+      root.render(<><ReportContent reportId="r2097" reportKind="task_report" taskReport={report} /><ReportDownloads reportId="r2097" /></>);
     });
     assert.equal(findButton(rootEl, "聚焦正文")?.getAttribute("aria-pressed"), "true");
     const view = rootEl.querySelector<HTMLElement>(".markdown-view")!;
+    await act(async () => view.querySelector<HTMLButtonElement>('[aria-label="复制 Markdown 原文"]')!.click());
+    assert.equal(copied(), markdown);
     await act(async () => findButton(view, "原文")!.click());
     assert.ok(view.querySelector("pre")?.textContent === markdown);
     await act(async () => findButton(view, "渲染")!.click());
-    assert.match(rootEl.textContent!, /目标评审[\s\S]*下一步[\s\S]*技术证据保留在正文[\s\S]*目标与缺口/);
+    assert.match(rootEl.textContent!, /目标评审[\s\S]*下一步[\s\S]*技术证据保留在正文[\s\S]*风险仍待核对[\s\S]*已声明数值[\s\S]*本轮读取的项目知识[\s\S]*目标与缺口[\s\S]*交付清单.txt/);
     assert.doesNotMatch(rootEl.textContent!, /goal_assessment|canvas_plan_audits|\b(?:satisfied|confirmed|eligible)\b/);
     for (const [label, data] of [["评审状态", input.task_outcome], ["计划审计", input.plan_gaps]] as const) {
       const button = findButton(rootEl, label);
@@ -112,18 +118,33 @@ test("#2097 任务报告原位展开两类数据，完整原文与下载字节�
   }
 });
 
-test("#2097 默认聚焦时原文和复制直接读取冻结正文，摘要包含两种详情", async (t) => {
-  const input = reportInput();
-  const { markdown } = finalizeTaskReportMarkdown(input, "");
+test("#2097 无评审和附注时空审计显示中文，原文仍保留冻结内容", async (t) => {
+  const { markdown, report } = emptyAuditReport();
   const { rootEl, cleanup } = setupDom();
   const root = createRoot(rootEl);
   t.mock.method(api, "reportCitations", async () => ({ recorded: true, items: [] }));
   t.mock.method(api, "reportMarkdown", async () => markdown);
-  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-  let copied = "";
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied = text; } } });
   try {
-    const taskReport = metadata(input);
+    await act(async () => root.render(<ReportContent reportId={report.id} reportKind="task_report" taskReport={report} />));
+    assert.equal(rootEl.querySelectorAll(".attn-bucket-toggle, .rpt-body-attn-bar").length, 0);
+    assert.match(rootEl.textContent!, /风险仍待核对[\s\S]*没有可用的计划审计记录/);
+    assert.doesNotMatch(rootEl.textContent!, /confirmed|unknown|done\/complete/);
+    await act(async () => findButton(rootEl, "原文")!.click());
+    assert.equal(rootEl.querySelector("pre")?.textContent, markdown);
+  } finally {
+    await act(async () => root.unmount());
+    cleanup();
+  }
+});
+
+test("#2097 交互报告切换聚焦时原文和复制直接读取冻结正文，摘要包含两种详情", async (t) => {
+  const { report: taskReport, markdown } = contractedReport();
+  const { rootEl, cleanup } = setupDom();
+  const root = createRoot(rootEl);
+  t.mock.method(api, "reportCitations", async () => ({ recorded: true, items: [] }));
+  t.mock.method(api, "reportMarkdown", async () => markdown);
+  const copied = captureClipboard(t);
+  try {
     await act(async () => root.render(<ReportContent reportId="other" reportKind="task_report" taskReport={taskReport} />));
     assert.ok(!rootEl.querySelector(".attn-bucket-toggle"));
     assert.match(rootEl.textContent!, /goal_assessment[\s\S]*canvas_plan_audits/);
@@ -135,12 +156,10 @@ test("#2097 默认聚焦时原文和复制直接读取冻结正文，摘要包�
     assert.equal(view.querySelectorAll(".attn-bucket-toggle").length, 2);
     await act(async () => view.querySelector<HTMLButtonElement>('[aria-label="复制 Markdown 原文"]')!.click());
     await act(async () => findButton(view, "原文")!.click());
-    assert.deepEqual([copied === markdown, view.querySelector("pre")?.textContent === markdown], [true, true], "聚焦时复制和源码都必须是冻结原文");
+    assert.deepEqual([copied() === markdown, view.querySelector("pre")?.textContent === markdown], [true, true], "聚焦时复制和源码都必须是冻结原文");
     await act(async () => findButton(view, "渲染")!.click());
     assert.match(rootEl.querySelector(".rpt-body-attn-summary")!.textContent!, /默认已收起：评审状态详情 · 计划审计详情/);
   } finally {
-    if (previous) Object.defineProperty(navigator, "clipboard", previous);
-    else Reflect.deleteProperty(navigator, "clipboard");
     await act(async () => root.unmount());
     cleanup();
   }

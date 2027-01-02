@@ -1,11 +1,15 @@
-import { CompletionPolicy, PlanAuditSource, PlanCriterionId, PlanResultOutcome, PlanTask, PlanTaskExecution, TaskContract } from "@deepsonar/shared-types";
+import {
+  CompletionPolicy, GoalCandidateClaim, PlanAuditSource, PlanCriterionId, PlanDecisionBasis,
+  PlanResultOutcome, PlanTask, PlanTaskExecution, TaskContract,
+} from "@deepsonar/shared-types";
 import { z } from "zod/v4";
 import type { TaskReport } from "./api";
 
 export type ReportMetadata = Pick<TaskReport, "id" | "status" | "input_uri" | "report_job_id" | "summary_json">;
 
 const id = z.string().trim().min(1);
-const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const contractDigest = GoalCandidateClaim.shape.task_contract_sha256;
+const planDigest = PlanDecisionBasis.shape.plan_sha256;
 const strings = z.array(z.string());
 const assessment = z.enum(["not_assessed", "blocked", "partially_satisfied", "criteria_satisfied"]);
 const eligibility = z.enum(["not_assessed", "not_applicable", "eligible", "ineligible", "blocked"]);
@@ -17,7 +21,7 @@ export const nativeTaskReport = z.object({
     import_origin: z.never().optional(), asset_citations_recorded: z.literal(true),
     task_outcome: z.object({
       task_assessment: z.union([assessment, z.literal("historical_input_without_task_assessment")]),
-      submission_eligibility: eligibility, task_contract_sha256: digest.nullable(),
+      submission_eligibility: eligibility, task_contract_sha256: contractDigest.nullable(),
     }),
   }),
 });
@@ -29,11 +33,11 @@ const criteria = z.array(z.object({
 const reviewData = z.object({
   schema_version: z.literal(1), mode: z.enum(["contracted", "unassessed", "invalid"]),
   contract: TaskContract.nullable(), contract_basis: z.literal("canvas"),
-  current_canvas_contract_sha256: digest.nullable(), task_contract_sha256: digest.nullable(), criteria,
-  source_contracts: z.array(z.object({ task_contract_sha256: digest, contract: TaskContract.optional(), criteria: criteria.optional() })),
+  current_canvas_contract_sha256: contractDigest.nullable(), task_contract_sha256: contractDigest.nullable(), criteria,
+  source_contracts: z.array(z.object({ task_contract_sha256: contractDigest, contract: TaskContract.optional(), criteria: criteria.optional() })),
   goal_assessment: assessment, submission_eligibility: eligibility, gaps: strings, truncated: z.boolean(),
   findings: z.array(z.object({
-    finding_id: id, source_job_id: id, task_contract_sha256: digest.nullable(),
+    finding_id: id, source_job_id: id, task_contract_sha256: contractDigest.nullable(),
     technical_status: z.enum(["pending", "confirmed", "refuted", "rework", "needs_human", "inconclusive", "unknown"]),
     research_admission: z.enum(["admitted_for_research", "blocked", "observation_only", "unassessed"]),
     goal_assessment: assessment, submission_eligibility: eligibility, gaps: strings,
@@ -41,15 +45,15 @@ const reviewData = z.object({
   task_results: z.array(z.object({
     artifact_id: id, fact_id: z.string(), source_job_id: id, source_attempt_id: id.nullable(),
     kind: z.enum(["delivery", "negative_result", "blocked", "not_executed", "unknown"]),
-    task_contract_sha256: digest.nullable(), assessment, gaps: strings, limitations: strings,
+    task_contract_sha256: contractDigest.nullable(), assessment, gaps: strings, limitations: strings,
   })).optional(),
   review_records: z.array(z.object({ artifact_id: id, gaps: strings.optional() })).optional(),
 });
 
 const criterionState = z.enum(["unbound", "satisfied", "contradicted", "conflict", "insufficient", "stale", "blocked"]);
 const planAudit = z.object({
-  source: PlanAuditSource, source_sha256: digest, updated_at: z.iso.datetime(), goal: z.string().nullable(),
-  plan_sha256: digest.nullable(), completion: CompletionPolicy.nullable(), proposed_outcome: PlanResultOutcome.nullable(),
+  source: PlanAuditSource, source_sha256: planDigest, updated_at: z.iso.datetime(), goal: z.string().nullable(),
+  plan_sha256: planDigest.nullable(), completion: CompletionPolicy.nullable(), proposed_outcome: PlanResultOutcome.nullable(),
   proposed_termination_reason: z.string().nullable(), open_questions: strings, trim_reasons: strings,
   completion_assessment: z.literal("unknown"), evidence_gap: z.literal("overall_completion_authority_unavailable"),
   criteria: z.array(z.object({

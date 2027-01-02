@@ -221,7 +221,7 @@ function ReportBody({
   );
   const canFocusMarkdown = Boolean(projection?.hasFoldedContent);
   const isFocused = canFocusMarkdown && attnMode === "focus";
-  const displayedMarkdown = isFocused ? projection!.primaryMarkdown : (markdown ?? "");
+  const displayedMarkdown = attnMode === "focus" && projection ? projection.primaryMarkdown : (markdown ?? "");
   const headingSlots = isFocused && projection
     ? new Map(projection.details.map((detail) => [detail.line, <ReportDetailToggle key={detail.id} {...detail} />]))
     : undefined;

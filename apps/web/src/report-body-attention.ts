@@ -376,7 +376,7 @@ export function projectTaskReportBody(
   const hasFoldedContent = details.length > 0 || disposedFindings.length > 0 || historicalAppendix.length > 0;
   return {
     rawMarkdown: markdown,
-    primaryMarkdown: hasFoldedContent ? primaryParts.join("\n\n") : markdown,
+    primaryMarkdown: hasFoldedContent || bySection.size > 0 ? primaryParts.join("\n\n") : markdown,
     details,
     disposedFindings,
     disposedUniqueCount,
