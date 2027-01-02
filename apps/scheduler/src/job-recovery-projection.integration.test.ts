@@ -281,6 +281,99 @@ if (testDatabaseUrl) {
         assert.match(metrics, /failure_code="context_window_exceeded",recovered="true",recovery="auto_retry"\} 1/);
         assert.match(metrics, /failure_code="context_window_exceeded",recovered="false",recovery="auto_retry"\} 1/);
       });
+      const checkSource = async (id: string, expected: string, sourceNo = 1) => {
+        const detail = detailSchema.parse(await get(`/jobs/${id}`, reader));
+        for (const rows of [detail.attempts, detail.device_binding.attempts]) {
+          assert.deepEqual(rows.filter(row => row.attempt_no === sourceNo).map(row => row.recovery), [expected]);
+        }
+      };
+      const finishNext = async (id: string, status: "failed" | "succeeded") => sql.begin(async raw => {
+        const tx = asSqlExecutor(raw);
+        assert.ok(await settleAttemptTerminal(tx, id, status));
+        await tx`UPDATE jobs SET status=${status}, finished_at=now() WHERE id=${id}`;
+      });
+      await t.test("确定性验证的真实交接仅在下一次执行成功时计入自动恢复", async () => {
+        const { handoffDeterministicFallbackAttempt } = await import("./domains/job-lifecycle/application.js");
+        const before = (await ops()).manual_recovery;
+        const reason = "deterministic_verify_fallback";
+        for (const status of ["failed", "succeeded"] as const) {
+          const id = randomUUID();
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+            VALUES (${id}, ${projectId}, ${canvasId}, 'verify_finding', 'provisioning', ${sql.json({})})`;
+          const attemptId = String((await createAttempt(sql, id)).id);
+          assert.ok(await sql.begin(tx => handoffDeterministicFallbackAttempt(asSqlExecutor(tx), { jobId: id, attemptId, reason })));
+          await checkSource(id, "auto_retry");
+          assert.deepEqual((await ops()).manual_recovery, before);
+          await finishNext(id, status);
+          await checkSource(id, "auto_retry");
+          if (status === "failed") assert.deepEqual((await ops()).manual_recovery, before);
+        }
+        assert.deepEqual((await ops()).manual_recovery, { manual_rerun: 1, recovered: 6, ratio: 0.1667 });
+        const metrics = await (await fetch(origin + "/metrics", { headers: global })).text();
+        for (const recovered of [true, false]) {
+          assert.ok(metrics.includes(`deepsonar_job_attempt_failures_7d{failure_code="${reason}",recovered="${recovered}",recovery="auto_retry"} 1\n`));
+        }
+      });
+      await t.test("交接布尔值必须与同次原因一致，缺失、冲突及字符串不能推断交接", async () => {
+        const reason = "deterministic_verify_fallback";
+        const handoff = { reason, handoff_to_llm_verify: true };
+        const id = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${id}, ${projectId}, ${canvasId}, 'verify_finding', 'succeeded', ${sql.json({})})`;
+        const before = (await ops()).manual_recovery;
+        const cases = [
+          [{ reason }, {}], [{ reason, handoff_to_llm_verify: "true" }, {}],
+          [{ reason: "exception" }, handoff], [handoff, { reason: "exception" }],
+          [{ reason, handoff_to_llm_verify: false }, handoff], [handoff, { reason, handoff_to_llm_verify: false }],
+          [{ handoff_to_llm_verify: true }, {}], [{ reason, retry_scheduled: true }, {}],
+          [{ reason: " " }, handoff],
+        ] as const;
+        for (const [i, [outcome, state]] of cases.entries()) {
+          const n = 2 * i + 1;
+          await sql`INSERT INTO job_attempts (job_id, attempt_no, status, outcome_json, state_json, finished_at) VALUES
+            (${id}, ${n}, 'failed', ${sql.json(outcome)}, ${sql.json({ outcome: state })}, now()),
+            (${id}, ${n + 1}, 'succeeded', '{}', '{}', now())`;
+          await checkSource(id, i === cases.length - 1 ? "auto_retry" : "unknown", n);
+        }
+        assert.equal((await ops()).manual_recovery.recovered, before.recovered + 1);
+      });
+      await t.test("原生只读摘要按系统审计精确归因，重复审计不重复计数，错绑与已释放声明不算恢复", async () => {
+        const { NATIVE_PLATFORM_STATUS_SUMMARY } = await import("./domains/job-lifecycle/replay-licence.js");
+        const { recordDurableSystemAudit, insertAuditLog } = await import("./audit.js");
+        const before = (await ops()).manual_recovery;
+        for (const status of ["failed", "succeeded"] as const) {
+          const id = randomUUID();
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+            VALUES (${id}, ${projectId}, ${canvasId}, ${NATIVE_PLATFORM_STATUS_SUMMARY}, 'failed', ${sql.json({})})`;
+          const source = String((await createAttempt(sql, id)).id);
+          await settleAttemptTerminal(sql, id, "failed", { reason: "exception" });
+          const after = { schema: "deepsonar.pty-recovery/v1", execution_profile: "deepsonar.native-status-summary-recovery/v1",
+            job_id: id, canvas_id: canvasId, attempt_id: source, target_attempt_no: 2 };
+          const entry = { projectId, resourceId: id, resourceType: "job", action: "job.recovery_resumed", after };
+          const claim = await recordDurableSystemAudit({ ...entry, action: "job.recovery_claimed" }, sql);
+          await recordDurableSystemAudit({ ...entry, action: "job.recovery_claim_released", after: { ...after, claim_id: claim } }, sql);
+          for (const wrong of [
+            { actorType: "user" }, { actorId: "other" }, { projectId: otherProject }, { resourceId: jobId },
+            { resourceType: "canvas" }, { result: "denied" }, { after: { ...after, schema: "other" } },
+            { after: { ...after, job_id: jobId } }, { after: { ...after, attempt_id: a3 } },
+            { after: { ...after, target_attempt_no: 3 } }, { after: { ...after, target_attempt_no: "2" } },
+          ] as const) await insertAuditLog(sql, { ...entry, actorType: "system", actorId: "scheduler", ...wrong });
+          await checkSource(id, "none");
+          await createAttempt(sql, id);
+          await finishNext(id, status);
+          await checkSource(id, "unknown");
+          assert.deepEqual((await ops()).manual_recovery, before);
+          await recordDurableSystemAudit(entry, sql);
+          await recordDurableSystemAudit(entry, sql);
+          await checkSource(id, "auto_retry");
+          if (status === "failed") assert.deepEqual((await ops()).manual_recovery, before);
+        }
+        assert.deepEqual((await ops()).manual_recovery, { manual_rerun: 1, recovered: 8, ratio: 0.125 });
+        const metrics = await (await fetch(origin + "/metrics", { headers: global })).text();
+        for (const recovered of [true, false]) {
+          assert.ok(metrics.includes(`deepsonar_job_attempt_failures_7d{failure_code="exception",recovered="${recovered}",recovery="auto_retry"} 1\n`));
+        }
+      });
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (endSql) await endSql().catch(() => undefined);

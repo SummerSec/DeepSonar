@@ -661,6 +661,12 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
           prepareNativeStatusSummaryRecovery(tx, owner.jobId)])).sort(), [false, true]);
         assert.ok(await lifecycle.claimPendingJob(owner.jobId));
         const next = String((await createAttempt(tx, owner.jobId)).id);
+        const { attemptFailureFacts } = await import("../../attempt-failures.js");
+        const facts = await tx`SELECT id, automatic, next_status FROM (${attemptFailureFacts(tx, {
+          jobId: owner.jobId, projectId: seed.projectId,
+        })}) f`;
+        assert.deepEqual([...facts], [{ id: owner.attemptId, automatic: "auto_retry", next_status: "active" }],
+          "原生摘要自动续做入队并创建后继后，只能确认重试来源，不能计为恢复成功");
         assert.equal(await readPtyCheckpointMaterial(tx, owner), null);
         assert.equal(await consumeNativeStatusSummaryRecovery(tx, owner.jobId, randomUUID()), null);
         const grants = await Promise.all([consumeNativeStatusSummaryRecovery(tx, owner.jobId, next),

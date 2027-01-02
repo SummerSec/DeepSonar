@@ -2,6 +2,7 @@ import { AttemptFailureCode, type AttemptRecovery } from "@deepsonar/shared-type
 import { sql } from "./db.js";
 import { PROVISION_RETRY_REASON } from "./provision-retry-budget.js";
 import { dashboardWindow, type DashboardWindow } from "./domains/dashboard/calendar.js";
+import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
 
 export const FAILURE_STATUSES = ["failed", "timeout", "orphan"] as const;
 
@@ -17,16 +18,33 @@ export function attemptFailureFacts(db: typeof sql, scope:
            WHEN a.status IN ('timeout', 'orphan') THEN a.status ELSE 'other' END AS failure_code,
       CASE WHEN n.id IS NULL THEN NULL
            WHEN outcome.reason IN (${PROVISION_RETRY_REASON}, 'provision_admission_deferred') THEN 'auto_provision_retry'
+           WHEN outcome.reason = 'deterministic_verify_fallback' THEN
+             CASE WHEN a.status='failed' AND outcome.handoff_confirmed THEN 'auto_retry' END
+           WHEN a.status='failed' AND j.type=${NATIVE_PLATFORM_STATUS_SUMMARY} AND a.attempt_no=1 AND EXISTS (
+             SELECT 1 FROM audit_logs g
+             WHERE g.project_id=j.project_id AND g.resource_type='job' AND g.resource_id=j.id::text
+               AND g.actor_type='system' AND g.actor_id='scheduler' AND g.result='ok'
+               AND g.action='job.recovery_resumed' AND g.after_json->>'schema'='deepsonar.pty-recovery/v1'
+               AND g.after_json->>'job_id'=j.id::text AND g.after_json->>'attempt_id'=a.id::text
+               AND g.after_json->'target_attempt_no'=to_jsonb(n.attempt_no)
+           ) THEN 'auto_retry'
            WHEN outcome.retry_scheduled = 'true'::jsonb THEN 'auto_retry' END AS automatic,
       n.status AS next_status, m.source_id IS NOT NULL AS manual_rerun_after,
       EXISTS (SELECT 1 FROM job_attempts later WHERE later.job_id=a.job_id AND later.attempt_no>a.attempt_no) AS has_later
     FROM job_attempts a JOIN jobs j ON j.id=a.job_id
     CROSS JOIN LATERAL (
       SELECT NULLIF(btrim(a.outcome_json->>'reason', E' \\t\\n\\r'), '') AS primary_reason,
-             NULLIF(btrim(a.state_json #>> '{outcome,reason}', E' \\t\\n\\r'), '') AS state_reason
+             NULLIF(btrim(a.state_json #>> '{outcome,reason}', E' \\t\\n\\r'), '') AS state_reason,
+             a.outcome_json->'handoff_to_llm_verify' AS primary_handoff,
+             a.state_json #> '{outcome,handoff_to_llm_verify}' AS state_handoff
     ) reasons
     CROSS JOIN LATERAL (
       SELECT COALESCE(primary_reason, state_reason) AS reason,
+             -- 至少一份记录同时具备原因和布尔交接标记，另一份不能与之冲突。
+             (primary_reason IS NULL OR state_reason IS NULL OR primary_reason=state_reason)
+               AND (primary_handoff IS NULL OR state_handoff IS NULL OR primary_handoff=state_handoff)
+               AND ((primary_reason IS NOT NULL AND primary_handoff='true'::jsonb)
+                 OR (state_reason IS NOT NULL AND state_handoff='true'::jsonb)) AS handoff_confirmed,
              COALESCE(a.outcome_json->'retry_scheduled',
                CASE WHEN primary_reason IS NULL OR primary_reason=state_reason
                     THEN a.state_json #> '{outcome,retry_scheduled}' END) AS retry_scheduled
