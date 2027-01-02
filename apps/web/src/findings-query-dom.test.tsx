@@ -309,6 +309,120 @@ test("copying a Finding location preserves all paths and reports clipboard denia
   }
 });
 
+test("重复处置在风险汇总、列表和筛选器中使用同一中文名（#2102）", async () => {
+  const env = await setup();
+  api.projectFindingsSummary = async () => ({ ...summary, disposition: [{ key: "duplicate", count: 1 }] });
+  const router = createMemoryRouter([{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }], {
+    initialEntries: ["/projects/project-a/findings?cursor=next"],
+  });
+  try {
+    await act(async () => env.root.render(<RouterProvider router={router} />));
+    const result = page("合成记录");
+    result.items[0].disposition = "duplicate";
+    await act(async () => env.requests[0].pending.resolve(result));
+    assert.match(env.container.textContent ?? "", /处置 · 重复（已提交）/);
+    const chip = Array.from(env.container.querySelectorAll<HTMLButtonElement>('[aria-label="项目风险汇总"] button'))
+      .find(button => button.textContent === "重复（已提交） 1");
+    assert.ok(chip);
+    await act(async () => chip.click());
+    assert.equal(env.requests[1].options?.disposition, "duplicate");
+    assert.equal(env.requests[1].options?.after, null);
+    assert.equal(env.container.querySelector('[aria-label="按处置状态筛选"]')?.textContent, "重复（已提交）");
+    assert.doesNotMatch(env.container.textContent ?? "", /duplicate/);
+  } finally {
+    router.dispose();
+    await env.cleanup();
+  }
+});
+
+test("人工标记重复只提交选中的同项目记录，失败保留选择，成功读回详情和历史（#2102）", async () => {
+  const env = await setup();
+  const original = { finding: api.finding, findingDuplicates: api.findingDuplicates, setFindingDisposition: api.setFindingDisposition };
+  const writes: Parameters<typeof api.setFindingDisposition>[1][] = [];
+  let reads = 0;
+  let loads = 0;
+  const target = { ...finding("target-a"), title: "原始记录", canvas_title: "另一任务" };
+  api.findingDuplicates = async id => {
+    assert.equal(id, "source");
+    if (++loads === 1) throw new Error("加载失败");
+    if (loads === 3) return { items: [] };
+    return { items: [target, finding(id), { ...target, id: "foreign", project_id: "project-b" }] };
+  };
+  api.finding = async id => {
+    reads++;
+    const saved = writes.length === 2;
+    return {
+      verification_control: null,
+      finding: { ...finding(id), raw_json: {}, source_job_type: "analyze", source_job_status: "succeeded",
+        disposition: saved ? "duplicate" : "open", duplicate_of: saved ? target.id : null, disposition_note: "同一问题" },
+      verification_jobs: [], verification_rounds: [], source_events: [],
+      trace: {
+        source: { job_id: "job-a", job_type: "analyze", job_status: "succeeded", node_id: null,
+          job_node_id: null, canvas_id: "task-a", at: "2026-01-01T00:00:00.000Z" },
+        evidence: { review: [], test: [] }, rounds: [], intents: [], hubs: [],
+        flow: { nodes: [], edges: [] }, gaps: [], node_ids: [], edge_ids: [],
+      },
+      disposition_history: saved ? [{ disposition: "duplicate", by: "经办人", at: null, note: null, evidence: [] }] : [],
+      derived_from_findings: [{ ...target, canvas_id: null, disposition: "duplicate" }],
+    };
+  };
+  api.setFindingDisposition = async (id, body) => {
+    writes.push(body);
+    if (writes.length === 1) throw new Error("duplicate_of 不存在");
+    return { ...finding(id), ...body };
+  };
+  const button = (label: string) => {
+    const found = Array.from(document.querySelectorAll("button")).find(item => item.textContent === label);
+    assert.ok(found, label);
+    return found;
+  };
+  const click = (element: HTMLElement) => act(async () => element.click());
+  try {
+    await act(async () => env.root.render(<MemoryRouter><ConfirmDialogProvider>
+      <FindingDetailPanel findingId="source" onClose={() => {}} />
+    </ConfirmDialogProvider></MemoryRouter>));
+    assert.equal(loads, 0);
+    const trigger = button("重复（已提交）");
+    await click(trigger);
+    await click(button("重新加载"));
+    assert.ok(document.activeElement === trigger, "重新加载不能让焦点落到页面顶部");
+    assert.equal(button("确认标记重复").disabled, true);
+    const select = document.querySelector<HTMLButtonElement>('[aria-label="关联原记录"]');
+    assert.ok(select);
+    await click(select);
+    const options = document.querySelectorAll<HTMLButtonElement>('[role="option"]');
+    assert.equal(options.length, 1);
+    assert.match(options[0].textContent ?? "", /原始记录/);
+    await click(options[0]);
+    assert.ok(document.activeElement === select, "选择后焦点回到关联记录框");
+    assert.equal(writes.length, 0);
+    await click(button("确认标记重复"));
+    assert.equal(reads, 1);
+    assert.match(document.body.textContent ?? "", /未能保存重复标记/);
+    assert.match(select.textContent ?? "", /原始记录/);
+    await click(button("确认标记重复"));
+    assert.equal(reads, 2);
+    assert.deepEqual(writes, Array(2).fill({ disposition: "duplicate", duplicate_of: target.id, note: "同一问题" }));
+    assert.equal(trigger.getAttribute("aria-pressed"), "true");
+    assert.ok(document.activeElement === trigger, "保存后焦点回到重复按钮");
+    assert.equal(document.querySelector('header a[href$="finding=target-a"]')?.textContent, "原记录 target-a");
+    for (const selector of ["header", '[aria-label="人工处置审计时间轴"]', '[aria-label="组合来源发现"]']) {
+      assert.match(document.querySelector(selector)?.textContent ?? "", /重复（已提交）/, selector);
+    }
+    assert.doesNotMatch(document.body.textContent ?? "", /duplicate|未能保存重复标记/);
+    await click(trigger);
+    assert.match(document.body.textContent ?? "", /当前项目没有相似记录/);
+    assert.equal(document.querySelector('[aria-label="关联原记录"]'), null);
+    await click(button("取消"));
+    assert.ok(document.activeElement === trigger, "取消后焦点回到重复按钮");
+    await click(button("待处置"));
+    assert.deepEqual(writes[2], { disposition: "open", note: "同一问题" });
+  } finally {
+    Object.assign(api, original);
+    await env.cleanup();
+  }
+});
+
 test("manual confirmed_vuln stays available regardless of technical verify status", async () => {
   const env = await setup();
   const writes: string[] = [];
@@ -316,8 +430,8 @@ test("manual confirmed_vuln stays available regardless of technical verify statu
     for (const status of FINDING_VERIFY_OPTIONS) {
       writes.length = 0;
       await act(async () => env.root.render(<FindingDispositionEditor
-        disposition="open" verifyStatus={status.value} busy={false} note=""
-        onNoteChange={() => {}} onChange={async value => { writes.push(value); }}
+        finding={{ ...finding("subject"), verify_status: status.value }} busy={false} note=""
+        onNoteChange={() => {}} onChange={async value => { writes.push(value.disposition); return true; }}
       />));
       const buttons = Array.from(env.container.querySelectorAll("button"));
       const confirm = buttons.find(button => button.textContent?.trim() === "漏洞存在")!;
@@ -330,8 +444,8 @@ test("manual confirmed_vuln stays available regardless of technical verify statu
     }
     for (const status of FINDING_VERIFY_OPTIONS) {
       await act(async () => env.root.render(<FindingDispositionEditor
-        disposition="open" verifyStatus={status.value} busy={true} note=""
-        onNoteChange={() => {}} onChange={async () => {}}
+        finding={{ ...finding("subject"), verify_status: status.value }} busy={true} note=""
+        onNoteChange={() => {}} onChange={async () => true}
       />));
       assert.ok(Array.from(env.container.querySelectorAll("button")).every(button => button.disabled));
     }

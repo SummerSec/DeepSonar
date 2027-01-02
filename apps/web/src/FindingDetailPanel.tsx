@@ -7,7 +7,7 @@ import {
   api,
   type FindingComment,
   type FindingDetail,
-  type FindingDisposition,
+  type FindingDispositionChange,
   type FindingLink,
 } from "./api";
 import { FindingLocation } from "./FindingLocation";
@@ -24,7 +24,9 @@ import { FindingIdCopy } from "./FindingIdCopy";
 import { FindingHandoffCopy, FindingHandoffFallback, type HandoffFallbackState } from "./FindingHandoffCopy";
 import { FindingLexicalSearch } from "./FindingLexicalSearch";
 import { SearchableSelect } from "./SearchableSelect";
-import { DISPOSITION_OPTIONS, SeverityBadge, StatusBadge, formatTime } from "./ui";
+import { SeverityBadge, StatusBadge, formatTime } from "./ui";
+import { useOptionalAuth } from "./auth";
+import { canAccessAnyScope } from "./permissions";
 import { FindingDispositionHistory } from "./FindingDispositionHistory";
 import { FindingVulnologyPanel } from "./FindingVulnologyPanel";
 import { DerivedFromFindingsSection } from "./components/DerivedFromFindingsSection";
@@ -73,6 +75,9 @@ function SidebarField({ label, children }: { label: string; children: ReactNode 
 
 export function FindingDetailPanel({ findingId, onClose }: { findingId: string; onClose: () => void }) {
   const confirm = useConfirmDialog();
+  const auth = useOptionalAuth();
+  const canDispose = !auth || canAccessAnyScope(auth.me, ["findings:write"]);
+  const detailSignal = useRef<AbortSignal | null>(null);
   const [detail, setDetail] = useState<FindingDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -97,34 +102,30 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const msg = message ?? (handoffFallback && "无法自动写入剪贴板，请在下方手动选择并复制交接摘要");
 
   const reload = useCallback(() => {
+    const signal = detailSignal.current;
+    if (!signal || signal.aborted) return Promise.resolve();
     setError(null);
     return api
-      .finding(findingId)
+      .finding(findingId, signal)
       .then((value) => {
-        setDetail(value);
-        setNote(value.finding.disposition_note ?? "");
-      })
-      .catch((e) => setError(String(e)));
-  }, [findingId]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setDetail(null);
-    setHandoffFallback(null);
-    api
-      .finding(findingId, controller.signal)
-      .then((value) => {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         setDetail(value);
         setNote(value.finding.disposition_note ?? "");
       })
       .catch((e) => {
-        if (!isAbortError(e, controller.signal)) setError(String(e));
+        if (!isAbortError(e, signal)) setError(String(e));
       });
-    return () => {
-      controller.abort();
-    };
   }, [findingId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    detailSignal.current = controller.signal;
+    setDetail(null);
+    setBusy(false);
+    setHandoffFallback(null);
+    void reload();
+    return () => controller.abort();
+  }, [reload]);
 
   const reportEligible = detail?.finding.id === findingId && detail.finding.verify_status === "confirmed";
   const isActiveFindingReportStatus = (status: string) =>
@@ -162,19 +163,26 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const isConfirmed =
     f?.verify_status === "confirmed" || f?.disposition === "confirmed_vuln";
 
-  const setDisposition = async (disposition: FindingDisposition) => {
+  const setDisposition = async (change: FindingDispositionChange) => {
+    const signal = detailSignal.current;
+    if (!canDispose || busy || !signal || signal.aborted) return false;
     setBusy(true);
+    setError(null);
     try {
-      await api.setFindingDisposition(findingId, {
-        disposition,
+      const saved = await api.setFindingDisposition(findingId, {
+        ...change,
         note: note.trim() || undefined,
       });
+      if (signal.aborted) return false;
+      setDetail(current => current && { ...current, finding: { ...current.finding, ...saved } });
       flash("状态已更新");
       await reload();
+      return true;
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (!signal.aborted && change.disposition !== "duplicate") setError(e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
-      setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   };
 
@@ -334,6 +342,11 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                     <KnownIssueBadge tags={f.tags_json} />
                     <StatusBadge status={f.verify_status} label={FINDING_VERIFY_LABELS[f.verify_status]} />
                     <StatusBadge status={f.disposition ?? "open"} />
+                    {f.disposition === "duplicate" && f.duplicate_of && (
+                      <Link to={`/projects/${f.project_id}/findings?finding=${f.duplicate_of}`} className="text-[var(--accent)] hover:underline">
+                        原记录 {f.duplicate_of.slice(0, 8)}
+                      </Link>
+                    )}
                   </>
                 )}
               </div>
@@ -459,10 +472,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                         <div key={member.finding_id} className="theme-input-surface rounded-lg border px-3 py-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-[13px] text-zinc-200">{member.title}</span>
-                            <span
-                              className="font-mono text-[10px] text-zinc-500"
-                              title={member.is_canonical ? "canonical" : "duplicate"}
-                            >
+                            <span className="font-mono text-[10px] text-zinc-500">
                               {member.is_canonical ? "主发现" : "重复项"}
                             </span>
                             <StatusBadge status={member.verify_status} label={FINDING_VERIFY_LABELS[member.verify_status]} />
@@ -710,10 +720,10 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
               </div>
 
               {/* ── Sidebar: like GH issue meta ── */}
-              <aside className="px-5 py-5 sm:px-6 lg:px-4">
+              <aside className="min-w-0 px-5 py-5 sm:px-6 lg:px-4">
                 <SidebarField label="状态">
-                  <FindingDispositionEditor disposition={f.disposition ?? "open"} verifyStatus={f.verify_status}
-                    busy={busy} note={note} onNoteChange={setNote} onChange={setDisposition} />
+                  {canDispose && <FindingDispositionEditor key={f.id} finding={f}
+                    busy={busy} note={note} onNoteChange={setNote} onChange={setDisposition} />}
                   {/* #1264：只有 confirmed_vuln 才是「人工确认」，其余处置只是最近一次人工处置；
                       技术验证照旧由 Verify 记录，两者不互相改写。 */}
                   {f.disposition_by && (

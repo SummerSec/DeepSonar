@@ -11,6 +11,8 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import type { FindingDisposition } from "./api";
+import { FINDING_DISPOSITION_LABELS } from "./finding-verification";
 import { SearchableSelect } from "./SearchableSelect";
 import { STATUS_COLOR, SEVERITY_COLOR } from "./semantics";
 
@@ -48,11 +50,11 @@ export const STATUS_LABEL: Record<string, string> = {
   confirmed_vuln: "漏洞存在",
   rejected_fp: "拒绝误报",
   resolved: "处理完成",
-  duplicate: "重复（已提交）",
+  duplicate: FINDING_DISPOSITION_LABELS.duplicate,
   archived: "已归档",
 };
 
-export const DISPOSITION_OPTIONS: { value: string; label: string }[] = [
+export const DISPOSITION_OPTIONS: { value: FindingDisposition; label: string }[] = [
   { value: "open", label: "待处置" },
   { value: "accepted", label: "接受" },
   { value: "human_reproducing", label: "人工复现中" },
@@ -60,6 +62,7 @@ export const DISPOSITION_OPTIONS: { value: string; label: string }[] = [
   { value: "rejected_fp", label: "拒绝误报" },
   { value: "resolved", label: "处理完成" },
   { value: "archived", label: "归档" },
+  { value: "duplicate", label: STATUS_LABEL.duplicate },
 ];
 
 function statusBadgeToken(status: string): string {

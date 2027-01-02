@@ -1257,6 +1257,10 @@ export type FindingDisposition =
   | "duplicate"
   | "archived";
 
+export type FindingDispositionChange =
+  | { disposition: "duplicate"; duplicate_of: string }
+  | { disposition: Exclude<FindingDisposition, "duplicate">; duplicate_of?: never };
+
 export type ListTimeRange = { time_from: string; time_before: string };
 
 export interface FindingQueryFilters extends Partial<ListTimeRange> {
@@ -1318,6 +1322,7 @@ export interface FindingSummary {
   summary: string | null;
   verify_status: string;
   disposition?: FindingDisposition | string;
+  duplicate_of?: string | null;
   disposition_note?: string | null;
   disposition_by?: string | null;
   disposition_at?: string | null;
@@ -3293,6 +3298,8 @@ export const api = {
   projectFindingsSummary: (projectId: string, opts?: Omit<FindingQueryFilters, "project_id">, signal?: AbortSignal) =>
     get<ProjectFindingsSummary>(`/projects/${projectId}/findings/summary${qs({ ...opts })}`, signal),
   finding: (id: string, signal?: AbortSignal) => get<FindingDetail>(`/findings/${id}`, signal),
+  findingDuplicates: (id: string, signal?: AbortSignal) =>
+    get<{ items: Pick<FindingSummary, "id" | "project_id" | "title" | "canvas_title">[] }>(`/findings/${encodeURIComponent(id)}/duplicates`, signal),
   findingTrace: (id: string, signal?: AbortSignal) => get<{ trace: FindingTrace }>(`/findings/${id}?view=trace`, signal),
   findingCandidates: async (id: string, cursor?: string | null, signal?: AbortSignal): Promise<FindingCandidatePage> => {
     const path = `/findings/${encodeURIComponent(id)}/candidates${qs({ cursor })}`;
@@ -3393,7 +3400,7 @@ export const api = {
     ),
   setFindingDisposition: (
     id: string,
-    body: { disposition: FindingDisposition; note?: string },
+    body: FindingDispositionChange & { note?: string },
   ) => send<FindingSummary>("PATCH", `/findings/${id}/disposition`, body),
   setFindingNeedsHuman: (id: string, body?: { verify_status: "needs_human"; reason?: string }) =>
     send<FindingSummary>("PATCH", `/findings/${id}/verify-status`, body ?? { verify_status: "needs_human" }),
