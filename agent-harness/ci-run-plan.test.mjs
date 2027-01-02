@@ -810,6 +810,7 @@ test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed
     ["agent-harness/chrome-test-smoke.mjs", ["chrome-test"]],
     ["deploy/chrome-fuzz-toolchain-preflight.sh", ["chrome-fuzz"]],
     ["deploy/Dockerfile.agent-chrome-fuzz", ["chrome-fuzz"]],
+    ["deploy/chrome-asan.sh", ["chrome-asan"]],
     ["deploy/chrome-asan-env.sh", ["chrome-asan"]],
   ]) {
     const plan = buildRunPlan({ ...prTiered, diffBytes: diff(change(path)) });
@@ -819,6 +820,9 @@ test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed
 
   const mixed = buildRunPlan({ ...prTiered, diffBytes: diff(change("deploy/chrome-audit-env.sh"), change("deploy/chrome-fuzz-env.sh")) });
   assert.deepEqual(mixed.chromeMatrix.map((entry) => entry.toolset), ["chrome-audit", "chrome-fuzz"]);
+  const summary = explainRunPlan(mixed);
+  assert.match(summary, /\| Chrome 矩阵 \| `chrome-audit`、`chrome-fuzz` \|/u);
+  assert.match(summary, /\*\*Chrome 矩阵跳过\*\*：`chrome-test`、`chrome-asan`/u);
 
   for (const path of [
     "deploy/chrome-headless.sh",
@@ -833,6 +837,43 @@ test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed
     const plan = buildRunPlan({ ...prTiered, diffBytes: diff(change(path)) });
     assert.deepEqual(plan.chromeMatrix.map((entry) => entry.toolset), allToolsets, `must fail closed for ${path}`);
   }
+
+  // Unsafe statuses (delete/rename/copy) and non-regular file modes must fail closed.
+  for (const record of [
+    ["D", "deploy/chrome-fuzz-env.sh"],
+    ["R100", "deploy/chrome-fuzz-env.sh", "deploy/chrome-fuzz-env-v2.sh"],
+    ["C100", "deploy/chrome-fuzz-env.sh", "deploy/chrome-fuzz-env-copy.sh"],
+  ]) {
+    const plan = buildRunPlan({ ...prTiered, diffBytes: diff(record) });
+    assert.deepEqual(plan.chromeMatrix.map((entry) => entry.toolset), allToolsets, `must fail closed for ${record.join(" ")}`);
+    assert.ok(plan.reasons.includes("chrome_matrix_unsafe_change_status"), record.join(" "));
+  }
+  for (const badMode of ["120000", "160000"]) {
+    const plan = planChromeMatrix({
+      status: PLAN_STATUSES.OK,
+      mode: RUN_MODES.READY_FULL,
+      tiered: true,
+      eventName: "pull_request",
+      records: [{ status: "M", oldMode: "100644", newMode: badMode, paths: ["deploy/chrome-fuzz-env.sh"] }],
+      paths: ["deploy/chrome-fuzz-env.sh"],
+    });
+    assert.deepEqual(plan.include.map((entry) => entry.toolset), allToolsets, badMode);
+    assert.equal(plan.reason, "chrome_matrix_unsafe_file_mode");
+  }
+
+  // docs and draft-fast modes skip the Chrome matrix cleanly, matching chrome-runtime.yml `if`.
+  const docs = planChromeMatrix({ status: PLAN_STATUSES.OK, mode: RUN_MODES.DOCS, tiered: true, eventName: "pull_request", paths: ["docs/README.md"] });
+  assert.deepEqual(docs.include, []);
+  assert.equal(docs.reason, "chrome_matrix_docs_only");
+  assert.match(explainRunPlan({ ...mixed, mode: RUN_MODES.DOCS, chromeMatrix: docs.include, reasons: [docs.reason] }), /\| Chrome 矩阵 \| 全部跳过 \|/u);
+
+  const draft = planChromeMatrix({ status: PLAN_STATUSES.OK, mode: RUN_MODES.DRAFT_FAST, tiered: true, eventName: "pull_request", paths: ["deploy/chrome-fuzz-env.sh"] });
+  assert.deepEqual(draft.include, []);
+  assert.equal(draft.reason, "chrome_matrix_draft_fast_path");
+
+  const unknownMode = planChromeMatrix({ status: PLAN_STATUSES.OK, mode: "unexpected", tiered: true, eventName: "pull_request", paths: ["deploy/chrome-fuzz-env.sh"] });
+  assert.deepEqual(unknownMode.include.map((entry) => entry.toolset), allToolsets);
+  assert.equal(unknownMode.reason, "chrome_matrix_full_default");
 
   const nonPr = planChromeMatrix({ status: PLAN_STATUSES.OK, mode: RUN_MODES.READY_FULL, tiered: true, eventName: "push", paths: ["deploy/chrome-fuzz-env.sh"] });
   assert.deepEqual(nonPr.include.map((entry) => entry.toolset), allToolsets);
@@ -849,4 +890,19 @@ test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed
   const workflow = readFileSync(join(ROOT, ".github/workflows/chrome-runtime.yml"), "utf8");
   assert.match(workflow, /chrome_matrix:\s*\$\{\{\s*steps\.plan\.outputs\.chrome_matrix\s*\}\}/u);
   assert.match(workflow, /matrix:\s*\$\{\{\s*fromJson\(needs\.plan\.outputs\.chrome_matrix\)\s*\}\}/u);
+  const triggerPaths = readWorkflowPullRequestPaths(workflow);
+  for (const required of [
+    "agent-harness/ci-run-plan.mjs",
+    "agent-harness/classify-ci-changes.mjs",
+    "agent-harness/path-match.mjs",
+  ]) {
+    assert.ok(triggerPaths.includes(required), `chrome-runtime.yml pull_request.paths missing ${required}`);
+  }
+  for (const target of CHROME_RUNTIME_TARGETS) {
+    assert.ok(
+      triggerPaths.some((p) => matchesPathPattern(p, target.dockerfile))
+      && triggerPaths.some((p) => matchesPathPattern(p, target.config)),
+      `chrome-runtime.yml pull_request.paths must cover ${target.toolset}`,
+    );
+  }
 });

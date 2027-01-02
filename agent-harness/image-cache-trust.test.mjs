@@ -310,7 +310,7 @@ test("#2094 v8-builder splits depot_tools, V8 sync, compiler-rt, and sysroot bef
     dockerfile.indexOf("FROM runtime-rootfs AS runtime-final"),
   );
   const depotIdx = v8Builder.indexOf("ensure_bootstrap");
-  const gclientIdx = v8Builder.indexOf("gclient sync");
+  const gclientIdx = v8Builder.indexOf("gclient sync --revision");
   const compilerRtIdx = v8Builder.indexOf("deepsonar-compiler-rt");
   const sysrootIdx = v8Builder.indexOf("install-sysroot.py --arch=arm64");
   const copyPreflightIdx = v8Builder.indexOf("COPY deploy/chrome-fuzz-toolchain-preflight.sh");
@@ -344,4 +344,14 @@ test("#2094 v8-builder splits depot_tools, V8 sync, compiler-rt, and sysroot bef
 
   const runCountBeforePreflight = (v8Builder.slice(0, copyPreflightIdx).match(/^RUN /gm) ?? []).length;
   assert.equal(runCountBeforePreflight, 4, "depot_tools, gclient sync, compiler-rt, and sysroot must be 4 separate RUN layers");
+
+  const beforePreflight = v8Builder.slice(0, copyPreflightIdx);
+  assert.doesNotMatch(beforePreflight, /^(?:COPY|ADD)\s+/m, "no COPY/ADD allowed before source/sysroot layers finish");
+  assert.doesNotMatch(v8Builder, /^ARG V8_VERSION\b/m, "unused ARG V8_VERSION must not live in v8-builder");
+  const argV8Idx = v8Builder.indexOf("ARG V8_COMMIT");
+  const argCompilerRtIdx = v8Builder.indexOf("ARG COMPILER_RT_COMMIT");
+  const argTargetArchIdx = v8Builder.indexOf("ARG TARGETARCH");
+  assert.ok(depotIdx < argV8Idx && argV8Idx < gclientIdx, "ARG V8_COMMIT must sit between Layer 1 and Layer 2");
+  assert.ok(gclientIdx < argCompilerRtIdx && argCompilerRtIdx < compilerRtIdx, "ARG COMPILER_RT_COMMIT must sit between Layer 2 and Layer 3");
+  assert.ok(compilerRtIdx < argTargetArchIdx && argTargetArchIdx < sysrootIdx, "ARG TARGETARCH must sit between Layer 3 and Layer 4");
 });
