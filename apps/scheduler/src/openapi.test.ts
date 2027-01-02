@@ -206,7 +206,7 @@ test("credential OpenAPI exposes safe metadata, health and impact/model APIs", (
   });
 });
 
-test("#2086 项目设置 GET 和 PATCH 声明可清空的知识下架覆盖", () => {
+test("#2086 项目知识下架设置的 PATCH 输入可清空，GET 和 PATCH 响应子字段非空且标明来源", () => {
   const { paths } = buildOpenApiDocument();
   const knowledge_retirement = {
     type: "object", nullable: true, additionalProperties: false,
@@ -216,12 +216,35 @@ test("#2086 项目设置 GET 和 PATCH 声明可清空的知识下架覆盖", ()
       enabled_at: { type: "string", nullable: true },
     },
   };
+  const source = { enum: ["project", "project_null", "global", "system_default"] };
+  const threshold = { properties: { value: { type: "integer" }, source } };
+  const effective_knowledge_retirement = {
+    readOnly: true, additionalProperties: false, required: ["idle_days", "negative_tasks", "enabled_at"],
+    properties: {
+      idle_days: threshold, negative_tasks: threshold,
+      enabled_at: { properties: { value: { format: "date-time" }, source, provisional: { type: "boolean" } } },
+    },
+  };
   const content = { "application/json": { schema: { properties: { knowledge_retirement } } } };
-  const responses = { "200": { content } };
-  assert.partialDeepStrictEqual(paths, { "/projects/{id}/settings": {
+  const responseFields = {
+    idle_days: { type: "integer", minimum: 1, maximum: 3650 },
+    negative_tasks: { type: "integer", minimum: 1, maximum: 1000 },
+    enabled_at: { type: "string" },
+  };
+  const responses = { "200": { content: { "application/json": { schema: {
+    required: ["knowledge_retirement", "effective_knowledge_retirement"],
+    properties: { knowledge_retirement: { ...knowledge_retirement, properties: responseFields }, effective_knowledge_retirement },
+  } } } } };
+  const expected = { "/projects/{id}/settings": {
     get: { "x-deepsonar-scope": "agents:read", responses },
     patch: { "x-deepsonar-scope": "agents:write", requestBody: { content }, responses },
-  } });
+  } };
+  assert.partialDeepStrictEqual(paths, expected);
+  const settings = (paths as typeof expected)["/projects/{id}/settings"];
+  for (const operation of [settings.get, settings.patch]) {
+    const schema = operation.responses["200"].content["application/json"].schema;
+    assert.deepEqual(schema.properties.knowledge_retirement.properties, responseFields);
+  }
 });
 
 test("credential project-reference OpenAPI documents scoped impact and global rejection", () => {

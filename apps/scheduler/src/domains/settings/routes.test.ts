@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import Fastify from "fastify";
-import { SettingsPatchBody, StoredProjectConfig } from "../../settings-validation.js";
+import { ProjectKnowledgeRetirementResponse, SettingsPatchBody, StoredProjectConfig } from "../../settings-validation.js";
 import { projectJobQuotaPatchExceedsGlobal, registerSettingsRoutes } from "./routes.js";
 
 test("#674 项目镜像策略 PATCH 被拒绝", async () => {
@@ -166,6 +166,11 @@ test("#2086 项目知识下架覆盖区分缺省、清空与阈值边界", () =>
   const stored = { knowledge_retirement: { knowledge_retirement_idle_days: 10 } };
   assert.deepEqual(StoredProjectConfig.parse(stored), stored);
   assert.equal(SettingsPatchBody.safeParse(stored).success, false, "受管入口只接受短名");
+  const mixed = { knowledge_retirement: { idle_days: 30, knowledge_retirement_idle_days: null } };
+  assert.deepEqual(StoredProjectConfig.parse(mixed), mixed);
+  for (const idle_days of [0, "30", 3651]) {
+    assert.equal(StoredProjectConfig.safeParse({ knowledge_retirement: { idle_days } }).success, false);
+  }
   for (const knowledge_retirement of [
     null, {}, { idle_days: null, negative_tasks: null, enabled_at: null },
     { idle_days: 1, negative_tasks: 1000 },
@@ -174,6 +179,8 @@ test("#2086 项目知识下架覆盖区分缺省、清空与阈值边界", () =>
     const body = { knowledge_retirement };
     assert.deepEqual(SettingsPatchBody.parse(body), body);
     assert.equal(StoredProjectConfig.safeParse(body).success, knowledge_retirement !== null);
+    assert.equal(ProjectKnowledgeRetirementResponse.safeParse(knowledge_retirement).success,
+      !Object.values(knowledge_retirement ?? {}).includes(null));
   }
 });
 

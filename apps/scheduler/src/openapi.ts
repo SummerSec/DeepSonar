@@ -1,5 +1,5 @@
 import { VerificationMetadataChange } from "./verify-metadata.js";
-import { ProjectKnowledgeRetirementPatch } from "./settings-validation.js";
+import { ProjectKnowledgeRetirementPatch, ProjectKnowledgeRetirementResponse } from "./settings-validation.js";
 /**
  * DeepSonar HTTP API OpenAPI 3 文档（机器可读 schema）。
  * 端点：GET /openapi.json、GET /schema（同源）、GET /schema.md（人类可读摘要）。
@@ -706,14 +706,35 @@ function listTimeQuery(field: string) {
 
 const FINDING_REPORT_DOWNLOAD_SCOPE = "单项报告需要 findings:read。若该 Finding 有人工引用，且该版冻结输入含这些引用或无法核实，还需 tasks:read，否则返回 403。";
 
-const ProjectRetirementSchema = z.toJSONSchema(ProjectKnowledgeRetirementPatch, { target: "openapi-3.0", io: "input" });
+const RetirementSource = {
+  type: "string", enum: ["project", "project_null", "global", "system_default"],
+  description: "project 为项目指定值，project_null 为项目存量空值按系统默认判定，global 为继承全局，system_default 为全局未提供有效值。",
+};
+const RetirementThreshold = {
+  type: "object", required: ["value", "source"], additionalProperties: false,
+  properties: { value: { type: "integer" }, source: RetirementSource },
+};
 const ProjectSettingsResponses = {
   "200": {
-    type: "object", required: ["knowledge_retirement"], additionalProperties: true,
+    type: "object", required: ["knowledge_retirement", "effective_knowledge_retirement"], additionalProperties: true,
     properties: {
       knowledge_retirement: {
-        ...ProjectRetirementSchema,
-        description: "仅返回项目显式覆盖的字段；没有覆盖时为 null。未覆盖的字段沿用全局规则。",
+        ...z.toJSONSchema(ProjectKnowledgeRetirementResponse, { target: "openapi-3.0" }),
+        description: "只返回有具体值的项目覆盖。无覆盖时为 null，仅有存量空值时为 {}。存量空值以 effective_knowledge_retirement 的 project_null 标明，仍按系统默认判定。非法存量字段须显式修正，读取或保留非法字段返回 400。",
+      },
+      effective_knowledge_retirement: {
+        type: "object", readOnly: true, additionalProperties: false, required: ["idle_days", "negative_tasks", "enabled_at"],
+        properties: {
+          idle_days: RetirementThreshold,
+          negative_tasks: RetirementThreshold,
+          enabled_at: {
+            type: "object", additionalProperties: false, required: ["value", "source", "provisional"],
+            properties: {
+              value: { type: "string", format: "date-time" }, source: RetirementSource,
+              provisional: { type: "boolean", description: "为 true 时启用时间仅供观察，不据此按闲置下架。" },
+            },
+          },
+        },
       },
     },
   },
@@ -3280,8 +3301,8 @@ const OPS: Op[] = [
       type: "object",
       properties: {
         knowledge_retirement: {
-          ...ProjectRetirementSchema,
-          description: "项目知识自动下架覆盖。idle_days 为闲置天数，negative_tasks 为确认采用后给出负评的独立根任务数，enabled_at 为不晚于当前时间的 UTC 启用时间（YYYY-MM-DDTHH:mm:ss.sssZ）。省略保留原值，字段传 null 继承全局，整个对象传 null 清空全部覆盖。宽限期 grace_days 仅限全局。",
+          ...z.toJSONSchema(ProjectKnowledgeRetirementPatch, { target: "openapi-3.0", io: "input" }),
+          description: "项目知识自动下架覆盖。idle_days 为闲置天数，negative_tasks 为确认采用后给出负评的独立根任务数，enabled_at 为不晚于当前时间的 UTC 启用时间（YYYY-MM-DDTHH:mm:ss.sssZ）。省略保留原值（含存量 null），显式传 null 删除对应字段并继承全局，整个对象传 null 清空全部覆盖。宽限期 grace_days 仅限全局。",
         },
         enabled_agent_clis: { type: "array", minItems: 1, items: { type: "string", enum: ["pi", "dsh"] } },
         enabled_credential_ids: { type: "array", items: { type: "string", format: "uuid" }, description: "显式收紧凭据范围；省略不改变，空数组禁止所有凭据。" },
