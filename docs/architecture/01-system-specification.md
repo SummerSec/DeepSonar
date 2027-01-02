@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -201,7 +201,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
   双 UUID 标签不是部署归属证明。共享资产 guest 探针要求唯一只读挂载，回归接既有 Actions。
 - **代码入口**：[Job lifecycle recovery](../../apps/scheduler/src/domains/job-lifecycle/application.ts)、[资源清理](../../apps/scheduler/src/resource-cleanup.ts)、[历史 Docker 卷只读归属核对](../SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)、[Attempt cancellation](../../apps/scheduler/src/domains/job-attempt/provision-cancellation.ts)。
-- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:integration:shared-assets-volume`。
+- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`（[终态写入与重复回收](../../apps/scheduler/src/terminal-settlement.integration.test.ts)）、`pnpm ci:integration:recovery`、`pnpm ci:integration:plan-protocol`、`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:integration:shared-assets-volume`。
 
 ### FR-JOB-005 未知外部效果禁止重放
 

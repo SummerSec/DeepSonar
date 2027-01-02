@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -258,9 +258,15 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
   - **停派与自动复检恢复**：仅检查失败时写入 `worker_nodes.dispatch_paused_at` 暂停派新任务（领取 SQL 过滤，心跳不清除），在途 Job、会话与沙箱不受影响。空闲停派宿主由挂在 `startDispatcher()` / `stopDispatcher()` 的定时复检循环（`startWorkerHealthCheckLoop()`）按最小间隔（`WORKER_HEALTH_REPROBE_INTERVAL_MS`）驱动。恢复要求连续通过 `resumePasses` 次（`worker_nodes.dispatch_resume_passes`，一次失败清零），写入与解除以 `worker_nodes.dispatch_check_token`（数据库 `RETURNING`）做 CAS；落地 `verified` / `resumed` / `paused` 后清进程内待检标记，未停派宿主验证通过即释放租约。
 - **宿主主动终止（#1181）**：FR-JOB-005 独立核对旧执行清理和传输中断。只有匹配当前 Attempt、沙箱与效果的宿主审计可确认主动终止；主动终止阻止自动恢复，迟到传输观察不得改写该结论，且确认沙箱销毁、撤权、租约释放与精确结算后仍保留旧执行已退出事实。单独的 `HOST_KILL` 错误文字不能证明终止或清理。隔离 PostgreSQL 回归覆盖上述分支。
 
+### 终态提交与回收（#2200）
+
+- `failExecution`、`finalizeJob` 和 Reaper 用 PostgreSQL 保存点隔离 `job.status_transition`。审计表维护锁不排队，写失败按 Job、触发方和 SQLSTATE 告警，并累计 `deepsonar_job_transition_audit_failures_total`。外层回滚时审计一起撤销。执行记录、快照、凭据撤销及其强制审计仍与终态一起提交或回滚。
+- Dispatcher 只对明确的数据库冲突和 `XX000` 有界重试结算事务，不重放执行器或销毁请求。未确认提交时告警并停止续租，保留资源等 Reaper 接管。已观测执行在失败事务内登记待收尾凭证，提交后按原归属清理，再推进计划和画布。进程中断后由 Reaper 接续。
+- 超时与租约扫描保持独立。执行截止和租约同时过期时，租约和普通停滞扫描让给超时扫描，包括使用 `started_at + timeout_sec` 推算截止、批次降级逐行处理或暂时跳过锁行的情况。同一调度进程共享原 Job、Attempt 和沙箱的在途销毁；Reaper 在凭证中记录已成功的外部清理，重试画布收尾时跳过该步骤。
+
 ### PTY 清理事实与精确对账（#1143）
 
-宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与带唯一 `prepare_id` 的 pending 清理围栏，在事务外有界销毁沙箱（不跨销毁 I/O 持有 Canvas/Job/Lease 行锁，避免与 worker-plane 查询共享连接池时发生重入自锁），再以相同锁序重核同一份 pending 清理围栏与最新观测审计未变更后结清精确原终态 marker；围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 失败路径在标记终态前先对已观测沙箱执行围栏与事务外销毁，并在 `failExecution` 同事务内、Plan 推进前完成 `agent_run` 结算，避免将已确认清理的失败误判为 `unknown_external_effect`。仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
+宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与带唯一 `prepare_id` 的 pending 清理围栏，在事务外有界销毁沙箱（不跨销毁 I/O 持有 Canvas/Job/Lease 行锁，避免与 worker-plane 查询共享连接池时发生重入自锁），再以相同锁序重核同一份 pending 清理围栏与最新观测审计未变更后结清精确原终态 marker；围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 先提交 `failExecution`，再按上述流程清理已观测沙箱；计划推进等待清理结果。仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
 
 断点内存 materializer 复用封存端完整 manifest schema、路径与容量限制，逐文件及会话原始字节重验摘要，拒绝文件/目录前缀冲突并独立持有字节；不读取新 owner、不写入沙箱、不消费授权、不启动 CLI，无自动派发。
 
