@@ -95,6 +95,52 @@ class ResourcePreflightTests(unittest.TestCase):
         self.assertNotIn("must-not-leak", output.getvalue())
         self.assertIn("SANDBOX_RESOURCE_LIMITS_UNKNOWN", output.getvalue())
 
+    def test_validate_container_limits_enforces_cpu_memory_pids_and_ceilings(self):
+        valid = {"HostConfig": {"Memory": 512 * 1024 * 1024, "PidsLimit": 256, "NanoCpus": 2_000_000_000, "CpuQuota": 0}}
+        preflight.validate_container_limits(valid)
+        preflight.validate_container_limits(
+            valid,
+            expected_limits={"memory": 512 * 1024 * 1024, "pids_limit": 256, "nano_cpus": 2_000_000_000},
+        )
+        # CpuQuota alone also satisfies CPU enforcement.
+        preflight.validate_container_limits({"HostConfig": {"Memory": 1024, "PidsLimit": 64, "NanoCpus": 0, "CpuQuota": 100_000}})
+
+        for bad in (
+            None,
+            {},
+            {"HostConfig": {"Memory": 0, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
+            {"HostConfig": {"Memory": 1024, "PidsLimit": -1, "NanoCpus": 1_000_000_000}},
+            {"HostConfig": {"Memory": 1024, "PidsLimit": 64, "NanoCpus": 0, "CpuQuota": 0}},
+            {"HostConfig": {"Memory": True, "PidsLimit": 64, "NanoCpus": 1_000_000_000}},
+        ):
+            with self.assertRaises(preflight.ResourcePreflightError) as err:
+                preflight.validate_container_limits(bad)
+            self.assertEqual(err.exception.code, "SANDBOX_RESOURCE_LIMITS_UNENFORCED")
+
+        for ceiling in (
+            {"memory": 256 * 1024 * 1024},
+            {"pids_limit": 128},
+            {"nano_cpus": 1_000_000_000},
+        ):
+            with self.assertRaises(preflight.ResourcePreflightError) as err:
+                preflight.validate_container_limits(valid, expected_limits=ceiling)
+            self.assertEqual(err.exception.code, "SANDBOX_RESOURCE_LIMITS_UNENFORCED")
+
+    def test_main_checks_container_when_env_is_set(self):
+        with patch.object(preflight, "read_engine_info", return_value=self.info()), \
+                patch.object(preflight, "check_container_limits") as check, \
+                patch.dict(os.environ, OPENSANDBOX_CHECK_CONTAINER="sandbox-123"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(preflight.main(), 0)
+            check.assert_called_once_with("sandbox-123")
+        output = io.StringIO()
+        with patch.object(preflight, "read_engine_info", return_value=self.info()), \
+                patch.object(preflight, "check_container_limits", side_effect=preflight.ResourcePreflightError("SANDBOX_RESOURCE_LIMITS_UNENFORCED", "missing CPU")), \
+                patch.dict(os.environ, OPENSANDBOX_CHECK_CONTAINER="sandbox-123"), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(preflight.main(), 1)
+        self.assertIn("SANDBOX_RESOURCE_LIMITS_UNENFORCED", output.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -404,6 +404,8 @@ const OPERATOR_NOTE_SETTLED_USAGE_UNKNOWN =
 const OPERATOR_NOTE_AWAITING_USAGE =
   "该网关模型请求仅用量待核实（不阻塞业务收口），原效果与用量账本保持 unknown 且不得重放；请平台管理员核对上游账单/网关账本，无需对此条执行人工结清";
 const OPERATOR_NOTE_JOB = "Job 行包含 attempt/session/用量与错误摘要；原文/会话走 evidence 端点，不在本诊断复述";
+const OPERATOR_NOTE_CANCEL_DEAD_END =
+  "已确认的平台死路且无未决外部效果：可通过受治理取消接口进行非成功收口（写入审计，不改写未知效果边界）";
 
 /** 单 Job 诊断（#1036 D item3）：人工结清后 usage 仍未知等场景的可查询下一步。 */
 export async function readRecoveryDiagnostics(db0: Database, jobId: string): Promise<RecoveryDiagnostics | null> {
@@ -478,6 +480,14 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
       method: "POST",
       path: `/jobs/${jobId}/effects/${row.effect_id}/settlement`,
       note: OPERATOR_NOTE_SETTLE,
+    });
+  }
+  if (String(job.status) === "waiting_human" && entry?.category === "confirmed_platform_dead_end" && unresolved.length === 0) {
+    next_actions.push({
+      action: "cancel_dead_end_job",
+      method: "POST",
+      path: `/jobs/${jobId}/cancel`,
+      note: OPERATOR_NOTE_CANCEL_DEAD_END,
     });
   }
   if (usageAwaiting.length > 0) {

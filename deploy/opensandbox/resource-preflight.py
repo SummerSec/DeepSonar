@@ -69,6 +69,56 @@ def validate_limits(info):
         raise ResourcePreflightError("SANDBOX_RESOURCE_LIMITS_UNKNOWN", "Unconfirmed limits: " + ", ".join(unknown))
 
 
+def validate_container_limits(inspect_payload, expected_limits=None):
+    """Verify per-container HostConfig resource enforcement limits (#2105 / D-10)."""
+    if not isinstance(inspect_payload, dict):
+        raise ResourcePreflightError("SANDBOX_RESOURCE_LIMITS_UNENFORCED", "Container inspect payload must be an object")
+    host_config = inspect_payload.get("HostConfig")
+    if not isinstance(host_config, dict):
+        raise ResourcePreflightError("SANDBOX_RESOURCE_LIMITS_UNENFORCED", "Container HostConfig is missing")
+    memory = host_config.get("Memory")
+    pids_limit = host_config.get("PidsLimit")
+    nano_cpus = host_config.get("NanoCpus")
+    cpu_quota = host_config.get("CpuQuota")
+    missing = []
+    if not isinstance(memory, int) or isinstance(memory, bool) or memory <= 0:
+        missing.append("memory")
+    if not isinstance(pids_limit, int) or isinstance(pids_limit, bool) or pids_limit <= 0:
+        missing.append("PIDs")
+    has_nano_cpus = isinstance(nano_cpus, int) and not isinstance(nano_cpus, bool) and nano_cpus > 0
+    has_cpu_quota = isinstance(cpu_quota, int) and not isinstance(cpu_quota, bool) and cpu_quota > 0
+    if not (has_nano_cpus or has_cpu_quota):
+        missing.append("CPU")
+    if missing:
+        raise ResourcePreflightError(
+            "SANDBOX_RESOURCE_LIMITS_UNENFORCED",
+            "Container lacks enforced limits: " + ", ".join(missing),
+        )
+    if expected_limits is not None:
+        max_memory = expected_limits.get("memory")
+        if max_memory is not None and memory > max_memory:
+            raise ResourcePreflightError("SANDBOX_RESOURCE_LIMITS_UNENFORCED", "Container memory exceeds expected ceiling")
+        max_pids = expected_limits.get("pids_limit")
+        if max_pids is not None and pids_limit > max_pids:
+            raise ResourcePreflightError("SANDBOX_RESOURCE_LIMITS_UNENFORCED", "Container PIDs limit exceeds expected ceiling")
+        max_nano_cpus = expected_limits.get("nano_cpus")
+        if max_nano_cpus is not None and (not has_nano_cpus or nano_cpus > max_nano_cpus):
+            raise ResourcePreflightError("SANDBOX_RESOURCE_LIMITS_UNENFORCED", "Container CPU limit exceeds or misses expected ceiling")
+
+
+def check_container_limits(container_id, expected_limits=None):
+    import docker
+
+    if not isinstance(container_id, str) or not container_id.strip():
+        raise ResourcePreflightError("SANDBOX_RESOURCE_LIMITS_UNENFORCED", "Container id is required")
+    client = docker.DockerClient(base_url="unix:///var/run/docker.sock", timeout=10)
+    try:
+        attrs = client.containers.get(container_id.strip()).attrs
+        validate_container_limits(attrs, expected_limits=expected_limits)
+    finally:
+        client.close()
+
+
 def check_server_entrypoint(image):
     """An override cannot silently lose an image-specific init or command."""
     import docker
@@ -103,7 +153,19 @@ def main():
         except Exception:
             print("OPENSANDBOX_SERVER_ENTRYPOINT_UNVERIFIED: use the pinned Server image or an immutable mirror with the same entrypoint and command")
             return 1
-    print("SANDBOX_RESOURCE_PREFLIGHT_OK: Engine declares CPU/memory/PIDs support; not per-container enforcement proof")
+    container_id = os.environ.get("OPENSANDBOX_CHECK_CONTAINER")
+    if container_id:
+        try:
+            check_container_limits(container_id)
+        except ResourcePreflightError as error:
+            print(error.code + ": " + str(error))
+            return 1
+        except Exception:
+            print("SANDBOX_RESOURCE_LIMITS_UNENFORCED: cannot inspect container resource limits")
+            return 1
+        print("SANDBOX_RESOURCE_PREFLIGHT_OK: Engine declares CPU/memory/PIDs support and container HostConfig limits verified")
+        return 0
+    print("SANDBOX_RESOURCE_PREFLIGHT_OK: Engine declares CPU/memory/PIDs support; pass OPENSANDBOX_CHECK_CONTAINER for per-container enforcement check")
     return 0
 
 
