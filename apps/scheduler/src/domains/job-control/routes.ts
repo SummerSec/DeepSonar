@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { registerHistoricalContinuationRoutes } from "./historical-continuation-routes.js";
 import { describeAttemptRecovery } from "../../provision-retry-budget.js";
+import { attemptFailureFacts } from "../../attempt-failures.js";
 
 import { observe } from "../../metrics.js";
 import { readCompletionExecutionState } from "../platform-api/completion-state.js";
@@ -11,14 +12,14 @@ import { SharedAssetInputsList, TaskGoalReviewRequest, normalizeTaskContract } f
 import { SharedAssetInputValidationError } from "../shared-assets/index.js";
 import { ControlInputError } from "../../control-input.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import rateLimit from "@fastify/rate-limit";
 import { registerRuntimeEvidenceRoutes } from "./runtime-evidence-routes.js";
 import { registerEffectSettlementRoutes } from "./effect-settlement-routes.js";
 import { registerRecoveryDiagnosticsRoutes } from "./recovery-diagnostics-routes.js";
 import { z } from "zod";
 import { projectPlanGaps } from "../plan-protocol/gap-projection.js";
-import { audit } from "../../audit.js";
+import { audit, recordDurableAudit } from "../../audit.js";
 import { applyHumanDisposition } from "./human-disposition.js";
 import { projectCredentialProviderError, projectJobEventPayload, projectJobPayload } from "../../credentials.js";
 import { extractDispatchPrompt, parseJsonRecord } from "../../job-dispatch-prompt.js";
@@ -603,10 +604,12 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const [events, findings, attempts, effectRows, broadcasts, usage, canvases] = await Promise.all([
       sql`SELECT id, job_seq, attempt_id, type, payload_json, created_at FROM events WHERE job_id = ${id} ORDER BY id LIMIT 50`,
       sql`SELECT id, fingerprint, title, severity, location, verify_status FROM findings WHERE job_id = ${id}`,
-      sql`SELECT id, attempt_no, status, phase, replay_policy, cancel_requested, cancel_requested_at,
+      sql`SELECT a.id, attempt_no, status, phase, replay_policy, cancel_requested, cancel_requested_at,
                  snapshot_identity_json, state_json, sandbox_id, session_id, outcome_json, error,
-                 started_at, finished_at, created_at, updated_at
-            FROM job_attempts WHERE job_id = ${id} ORDER BY attempt_no DESC`,
+                 started_at, finished_at, created_at, updated_at, f.failure_code AS failure_reason, f.manual_rerun_after
+            FROM job_attempts a
+            LEFT JOIN (${attemptFailureFacts({ jobId: String(job.id), projectId: String(job.project_id) })}) f ON f.id=a.id
+            WHERE a.job_id = ${id} ORDER BY attempt_no DESC`,
       sql`SELECT e.id, e.attempt_id, e.effect_id, e.effect_kind, e.step, e.replay_policy, e.status,
                  e.resource_identity_json, e.intent_json, e.settlement_json, e.evidence_ref, e.error,
                  e.created_at, e.effect_started_at, e.settled_at, e.updated_at,
@@ -669,10 +672,10 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         : undefined,
     );
     const latestAttemptNo = attempts.reduce((max, attempt) => Math.max(max, Number(attempt.attempt_no ?? 0)), 0);
-    // 只有失败终态的 Attempt 才谈「后来怎么恢复的」；成功/在跑的不得被标成失败后恢复。
-    // 没有任何按次证据能把 rerun 审计绑到某一次失败（audit 只记 Job 级状态），
-    // 所以不做时间窗猜测：之后还有 Attempt 但无按次证据时如实留 unknown。
-    const failedAttemptStatuses = new Set(["failed", "timeout", "cancelled", "orphan", "interrupted", "unknown"]);
+    const diagnosticAttempts = attempts.map(({ manual_rerun_after, ...attempt }) => Object.assign(attempt, {
+      recovery: attempt.failure_reason === null ? null
+        : describeAttemptRecovery(attempt, latestAttemptNo, { manualRerunAfter: manual_rerun_after === true }),
+    }));
     const attemptById = new Map(attempts.map((attempt) => [String(attempt.id), attempt]));
     const blockingEffects: Array<Record<string, unknown>> = [];
     const usageAwaitingVerification: Array<Record<string, unknown>> = [];
@@ -745,16 +748,13 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         snapshot,
         canvasTarget: canvas?.target_json,
         roleName: String(snapshot && typeof snapshot === "object" ? (snapshot as Record<string, unknown>).name ?? job.type ?? "" : job.type ?? ""),
-        attempts: attempts.map((attempt) => ({
+        attempts: diagnosticAttempts.map((attempt) => ({
           id: String(attempt.id),
           attempt_no: attempt.attempt_no ?? null,
           status: String(attempt.status),
           error: (attempt.error as string | null) ?? null,
-          failure_reason: readAttemptFailureReason(attempt.outcome_json),
-          // #1473：这次失败后来是自动重试、人工 rerun 还是没人接手；非失败 Attempt 不判定。
-          recovery: failedAttemptStatuses.has(String(attempt.status))
-            ? describeAttemptRecovery(attempt, latestAttemptNo)
-            : null,
+          failure_reason: attempt.failure_reason,
+          recovery: attempt.recovery,
         })),
       }),
     ]);
@@ -779,7 +779,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
           : projectJobEventPayload(event.payload_json),
       })),
       findings,
-      attempts,
+      attempts: diagnosticAttempts,
       provision_diagnostics: provisionDiagnostics,
       process_diagnostics: processDiagnostics,
       gateway_stream_diagnostic: gatewayStreamDiagnostic,
@@ -797,13 +797,6 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     };
     });
   });
-
-  /** job_attempts.outcome_json.reason 是调度器分类后的终态原因；只取字符串，不猜其它形状。 */
-  function readAttemptFailureReason(outcome: unknown): string | null {
-    if (!outcome || typeof outcome !== "object" || Array.isArray(outcome)) return null;
-    const reason = (outcome as Record<string, unknown>).reason;
-    return typeof reason === "string" && reason ? reason : null;
-  }
 
   /** Keyset event pages keep the heavy timeline out of the Job detail request. */
   app.get("/jobs/:id/events", async (req, reply) => {
@@ -1064,60 +1057,28 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     return { canvas_id: canvasId, cancelled, reason };
   });
 
-  // 使用创建期冻结快照重新执行：同 Job、新 Attempt。当前受治理身份已经
-  // 漂移时必须 fail closed，禁止静默继续使用旧 CLI/model/credential/runtime。
-  app.post("/jobs/:id/resume", async (req, reply) => {
+  async function manualRequeue(req: FastifyRequest, reply: FastifyReply, action: "job.resume" | "job.rerun" | "job.rerun_current") {
     const { id } = req.params as { id: string };
-    const result = await requeueJob(id, "resume-frozen");
-    if (result.kind !== "ok") return sendRequeueError(reply, result, "resume-frozen");
-    await audit(req, {
-      action: "job.resume",
-      resourceType: "job",
-      resourceId: id,
-      projectId: (result.job.project_id as string) ?? null,
-      before: { status: result.from_status },
-      after: {
-        status: "pending",
-        execution: "frozen_snapshot",
-        snapshot_refreshed: false,
-      },
+    const current = action === "job.rerun_current";
+    const mode = current ? "rerun-current" : "resume-frozen";
+    const result = await requeueJob(id, mode, undefined, {
+      // #1223：只有当前配置重跑可以显式放弃不可用的断点。
+      abandonCheckpoint: current && (req.body as { abandon_checkpoint?: unknown } | null)?.abandon_checkpoint === true,
+      manual: { action, record: (tx, entry) => recordDurableAudit(req, entry, tx) },
     });
+    if (result.kind !== "ok") return sendRequeueError(reply, result, mode);
     return {
       ...result.job,
-      execution: "frozen_snapshot",
-      snapshot_refreshed: false,
+      execution: current ? "current_snapshot" : "frozen_snapshot",
+      snapshot_refreshed: current,
+      ...(current ? { abandoned_checkpoint: result.abandoned_checkpoint } : {}),
       provenance: result.provenance,
-      message: "已使用旧冻结快照重新入队；Dispatcher 将为同一 Job 创建新 Attempt",
+      message: current ? "已按当前配置重冻快照并重新入队；画布与历史 Attempt/effect 保持不变"
+        : "已使用旧冻结快照重新入队；Dispatcher 将为同一 Job 创建新 Attempt",
     };
-  });
+  }
 
-  // 按当前 RoleConfig/Credential/项目策略完整重冻，再以同 Job、新 Attempt 执行。
-  app.post("/jobs/:id/rerun-current", async (req, reply) => {
-    const { id } = req.params as { id: string };
-    // #1223：断点不可用时允许显式放弃现场（沿用既有重跑审计与准入，不新增路由）。
-    const abandonCheckpoint = (req.body as { abandon_checkpoint?: unknown } | null)?.abandon_checkpoint === true;
-    const result = await requeueJob(id, "rerun-current", undefined, { abandonCheckpoint });
-    if (result.kind !== "ok") return sendRequeueError(reply, result, "rerun-current");
-    await audit(req, {
-      action: "job.rerun_current",
-      resourceType: "job",
-      resourceId: id,
-      projectId: (result.job.project_id as string) ?? null,
-      before: { status: result.from_status },
-      after: {
-        status: "pending",
-        execution: "current_snapshot",
-        snapshot_refreshed: true,
-        ...(result.abandoned_checkpoint ? { abandoned_checkpoint: true } : {}),
-      },
-    });
-    return {
-      ...result.job,
-      execution: "current_snapshot",
-      snapshot_refreshed: true,
-      abandoned_checkpoint: result.abandoned_checkpoint,
-      provenance: result.provenance,
-      message: "已按当前配置重冻快照并重新入队；画布与历史 Attempt/effect 保持不变",
-    };
-  });
+  app.post("/jobs/:id/resume", (req, reply) => manualRequeue(req, reply, "job.resume"));
+  app.post("/jobs/:id/rerun", (req, reply) => manualRequeue(req, reply, "job.rerun"));
+  app.post("/jobs/:id/rerun-current", (req, reply) => manualRequeue(req, reply, "job.rerun_current"));
 }

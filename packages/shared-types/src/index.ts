@@ -299,6 +299,19 @@ export const JobStatus = z.enum([
 ]);
 export type JobStatus = z.infer<typeof JobStatus>;
 
+/** 失败投影与监控标签只接受调度器的有限分类，不能带入错误原文。 */
+export const AttemptFailureCode = z.enum([
+  "egress_port_conflict", "sandbox_start_failed", "provision_retry", "provision_timeout",
+  "provision_admission_deferred", "runtime_image_not_ready", "device_not_authorized", "device_not_available",
+  "platform_completion_blocked", "platform_handler_failed", "credential_in_business_data",
+  "context_window_exceeded", "pi_stream_truncated", "event_payload_control_characters",
+  "reaper_timeout", "reaper_stall", "lease_expired", "scheduler_restart",
+  "exception", "timeout", "orphan", "other",
+]);
+export type AttemptFailureCode = z.infer<typeof AttemptFailureCode>;
+export const AttemptRecovery = z.enum(["auto_provision_retry", "manual_rerun", "none", "unknown"]);
+export type AttemptRecovery = z.infer<typeof AttemptRecovery>;
+
 /** 调度器效果账本与 Web 展示共用的外部操作种类。 */
 export const EFFECT_KINDS = [
   "provision",

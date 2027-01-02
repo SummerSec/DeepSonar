@@ -9,7 +9,7 @@ import {
   shanghaiStartUtc,
   shanghaiYmd,
   shiftYmd,
-} from "./overview.js";
+} from "./calendar.js";
 
 export const USAGE_PERIODS = ["day", "week", "month", "custom"] as const;
 export type UsagePeriod = (typeof USAGE_PERIODS)[number];

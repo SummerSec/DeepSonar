@@ -1,3 +1,5 @@
+import type { AttemptRecovery } from "@deepsonar/shared-types";
+
 /**
  * Sidecar / CONTAINER_START_FAILED 自动重试预算按本 Job 已消耗的
  * provision_retry 次数计算，不看 attempt_no。
@@ -45,7 +47,7 @@ export function planAutomaticProvisionRetry(consumedProvisionRetries: number): A
   return { retry: false, nextRetryCount: consumed };
 }
 
-export type AttemptRecovery = "auto_provision_retry" | "manual_rerun" | "none" | "unknown";
+export type { AttemptRecovery };
 
 /**
  * #1473 第二部分：这次失败后来是怎么恢复的。

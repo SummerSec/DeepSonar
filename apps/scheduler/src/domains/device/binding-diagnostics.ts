@@ -75,7 +75,8 @@ export interface DeviceBindingAttempt {
   status: string;
   state: DeviceBindingState;
   reason: string;
-  /** 失败终态后来怎么恢复的（#1473）；非失败 Attempt 与没有证据时为 null。 */
+  failure_reason: string | null;
+  /** 失败后的重试方式；非失败执行为 null。 */
   recovery: AttemptRecovery | null;
   /** 该 Attempt 的租约显示行（有界窗口内的部分）；分档判定用计数，不用显示窗口。 */
   leases: DeviceBindingLease[];
@@ -277,7 +278,7 @@ export function deriveDeviceBinding(input: DeviceBindingInputs): DeviceBindingDi
       attempt_no: attempt.attempt_no,
       status: attempt.status,
       ...verdict,
-      // 投影要保留调用方算好的恢复来源；不传就如实记 null。
+      failure_reason: attempt.failure_reason,
       recovery: attempt.recovery ?? null,
       leases: display,
     };

@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -63,7 +63,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET | /dashboard/overview | projects:read | 态势 P0 运营总览聚合：项目/任务/Job/默认人类关注口径 Finding 总量与状态分布（按项目 `minVerifySeverity` 收敛并排除 `refuted`/`false_positive`/`archived`/`rejected_fp`）、次级计数 `below_threshold_findings`/`excluded_or_archived_findings`、今日与近 7 日（Asia/Shanghai）新建/完成任务与新增 Finding、活跃项目 Top N 与最近活动；项目级 token 只看到本项目 |
-| GET | /dashboard/ops | projects:read | 态势 P1/P2 服务端运营指标：Finding severity/disposition/verify 分布（与 `overview` 同口径收敛并附次级计数）、高风险未闭环、项目/任务覆盖、近 7 日成功率/耗时/角色对比、并发水位（`concurrency.active` 与 `utilization` 仅计 `claimed/provisioning/running`）与失败原因；`query_planes.snapshot=current`、`throughput=history` |
+| GET | /dashboard/ops | projects:read | 态势 P1/P2 服务端运营指标：Finding severity/disposition/verify 分布（与 `overview` 同口径收敛并附次级计数）、高风险未闭环、项目/任务覆盖、近 7 日成功率/耗时/角色对比、并发水位（`concurrency.active` 与 `utilization` 仅计 `claimed/provisioning/running`）；`jobs.failure_reasons` 按失败执行分类，`jobs.manual_recovery.ratio` 为来源明确且直接后继成功的恢复中人工重跑所占比例（无分母为 null）；`query_planes.snapshot=current`、`throughput=history` |
 | GET | /dashboard/usage | projects:read | 按观测时间聚合用量。`period=day\|week\|month` 为北京时间日历窗口，`period=custom` 的 `from` 和 `to` 按日期含首尾，按 ISO 时刻含起点不含终点。跨度上限见[查询实现](../../../apps/scheduler/src/domains/dashboard/usage.ts)。可选 `project_id`，项目级 token 只看到本项目。仅 `projects:read` 时只提供汇总。另有 `tasks:read` 才能查看本期任务排行、受影响任务及按 `canvas_id` 查询。`series` 含每日状态笔数，`reconciliation` 分列已确认零用量、本期未确认和期前仍未确认笔数。期前只计笔数，可调整时间窗查询。不定价。 |
 | GET | /dashboard/summary-audit | projects:read | 只读核对 `goal_dispatcher` 历史记录的持久化提示词字节/字符（`dispatched_prompt`，不证明提供方完整接收）、持久化 `project_summary` 重序列化 JSON 字节/字符（`basis=reserialized_persisted_project_summary`，非原始请求字节或 token 数）、提供方输入用量、不可取得费用（恒为 `unavailable`）及截断/遗漏/陈旧/失败标识；`read_only=true` 表示只读查询且不改写历史记录，未知不显示为零，不返回原始正文、提示词或凭据。仅 `projects:read` 时返回聚合指标（不含发现截断计数），`run_details_visible=false` 且 `runs` 为空；另有 `tasks:read` 时返回单次运行元数据与非发现分段字节；另有 `findings:read` 时才返回 `findings_summary`/`recent_confirmed_findings` 分段及 `summary_findings_truncated` 标记与计数。支持 `period=day\|week\|month\|custom`、`from`/`to`、`project_id`。 |
 | GET | /dashboard/quality | projects:read | 只读质量指标（#445 Phase 1）：确认率、误报率、Verify 分歧率、人工介入率、单 Finding token/时间成本。从 Job / Finding / Verify / Usage Ledger 派生，不改变 Hub 决策。可选 `project_id`/`canvas_id` |
@@ -191,7 +191,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | POST | /jobs | tasks:write | 直接建公共角色 job `{project_id, type, title?, payload?, shared_asset_inputs?, priority?, timeout_sec?}`；`shared_asset_inputs` 为可选精确版本引用数组，越权拒绝不披露存在性、升版冲突返回 `409 shared_asset_input_superseded`；`type` 必须是当前角色名；公共入口对 `hub_reason` / `verify_finding` / `report` 返回 409；leftover `audit_module` / `hub` 不再映射为当前身份；`verify` 仅为 runtime-image smoke 兼容别名，不能伪造 scheduling purpose；系统 Job 由 Scheduler 创建 |
 | — | `POST /jobs` 的 `payload.goal_review` | tasks:write | 可选严格评审请求 `{schema_version:1, finding_id? , fact_id?, candidate_artifact_id, task_contract_sha256, criterion_ids}`，`finding_id` 与 `fact_id` 必须恰好提供一个；前者为研究候选，后者为 `emit_fact.artifact.task_result` 生成的 delivery/negative_result Fact（blocked/not_executed 不可评为成果），对应 Artifact 必须一致。复用当前项目候选所属 Canvas 并冻结来源；非法结构 400、来源不可用 404、版本/前置条件不符 409，拒绝不创建新 Canvas。普通 Job 与 Hub 共用冻结规则，不能用请求自授权；详见[任务判据评审](../../../docs/TASK_GOAL_REVIEW.md)。 |
 | GET | /jobs | tasks:read | 列表；`?project_id=` 可选 |
-| GET | /jobs/:id | tasks:read | 详情（含事件）；`query_plane=current`，含导入 `provenance`；`human_request` 独立有界读取最近持久人工请求（无事件为 null），返回事件/Attempt 引用、时间、current 与原因/subject/guidance；不受首批 50 条事件影响。终态保留接受历史但不建议继续等待人工，历史读取不授权恢复 |
+| GET | /jobs/:id | tasks:read | 详情（含事件）；`attempts[]` 与 `device_binding.attempts[]` 按次提供 `failure_reason`、`recovery`，重试方式与执行结果分开判断；`query_plane=current`，含导入 `provenance`；`human_request` 独立有界读取最近持久人工请求（无事件为 null），返回事件/Attempt 引用、时间、current 与原因/subject/guidance；不受首批 50 条事件影响。终态保留接受历史但不建议继续等待人工，历史读取不授权恢复 |
 | GET | /jobs/:id/events | tasks:read | 语义事件分页（`cursor/limit`）；`query_plane=history`，含 `attempt_id` |
 | GET | /jobs/:id/evidence | tasks:read | 运行证据 manifest 与 transcript URI；finalized manifest 缺失但 `attempts/*/stream.ndjson` 存在时返回有界 synthetic/inflight manifest；已销毁容器中的 Session 不伪造，以 `capture_error` 明示 |
 | GET | /jobs/:id/evidence/runtime | tasks:read | #990 完整 Pi RPC 回读：必填 `path/attempt_id/sha256`，可选 RFC 6901 `pointer`（空串选根）及选中值 `bytes` 断言；只读本 Job manifest 已索引的所选 Attempt 归档，先核验实际源 hash/长度，再 OM 脱敏、返回完整 typed `value`。`source` 为不可变归档元数据，返回 `bytes/sha256` 为实际值；缺损、越界、字段/指针非法、hash/长度不符或超读取预算明确拒绝。不触发 Agent 输入，预算/详细协议见 [Pi RPC 专题](../../../docs/PI_RPC_PAYLOAD_LIMITS.md) 与 `apps/scheduler/src/runtime-evidence.ts`（核对 2026-11-08；最终 Actions 待验收） |
@@ -206,6 +206,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | GET | /jobs/waiting-classification | admin | #1036 A / #1752 只读盘点：跨 Job waiting_human/failed/timeout/orphan 按「未知效果 / 平台死路 / 模型修正耗尽 / 原因未确认的修正耗尽 / 业务决定 / 授权等待 / 无信号」分类，附带未结清效果计数、人工主题 kind、被拒完成次数、回执身份核对（`rejected_completion_verified`，不等于归因已确认）、受控归因（`rejected_completion_cause` 与白名单 `rejected_completion_error_codes`）、最新 Attempt 平台恢复失败（`platform_recovery_failed`）与修正预算状态；query `project_id`（逗号多选）/ `status` / `limit`（≤100）；不返回业务文本，单 Job 细节走 /jobs/:id/recovery-diagnostics（核对 2026-12-22） |
 | POST | /canvases/:id/jobs/cancel-active | jobs:control | 取消画布当前活跃 Jobs |
 | POST | /jobs/:id/resume | jobs:control | failed/timeout/orphan/waiting_human 使用旧冻结快照重新执行（同 Job、新 Attempt）；导入 cancelled 返回 `409 JOB_IMPORTED_READONLY`；当前受治理身份漂移或无法解析时返回 `409 SNAPSHOT_STALE`。这会创建新的执行 Attempt，不承诺跨进程恢复 DSH 持久 Session；DSH 进程级恢复明确返回 `CONTEXT_RESUME_UNSUPPORTED` |
+| POST | /jobs/:id/rerun | jobs:control | 人工按原快照重跑。沿用 `resume` 的准入检查。只有后继执行与审计绑定相符才显示人工重跑。 |
 | POST | /jobs/:id/rerun-current | jobs:control | failed/timeout/orphan/waiting_human 按当前 RoleConfig/Credential/项目网络、共享资产与 runtime image 策略完整重冻后重新执行；保留同 job_id、payload/parent/canvas/Intent/Fact/Finding 与旧 Attempt/effect |
 
 ### Job-scoped Control API：目标授权与 Plan v2
