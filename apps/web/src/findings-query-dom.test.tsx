@@ -437,6 +437,123 @@ test("#2102 真实登录区分权限核实、授权和拒绝，切号或切换�
     me.resolve(operator);
     await act(async () => session.refresh());
     assert.ok(dispositionButton("重复（已提交）"));
+    const beforeClear = reads.length;
+    await act(async () => session.setToken(""));
+    assert.equal(session.me?.authenticated, false, "清空本地令牌必须结束认证态");
+    assert.doesNotMatch(text(), /只读记录|正在确认|同一问题/);
+    assert.equal(reads.length, beforeClear);
+    await act(async () => session.login(user.username, crypto.randomUUID()));
+    assert.ok(dispositionButton("重复（已提交）"));
+    assert.equal(reads.length, beforeClear + 1);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后续编，变更范围清除草稿", async (t) => {
+  const env = await setup();
+  const status = await api.authStatus();
+  let failure: "status" | "me" | "denied" | null = null;
+  const actor = { type: "api_token", name: "合成经办人", role: null, project_id: "project-a", scopes: ["findings:read", "findings:write"] };
+  const denied = (status: number) => Object.assign(new Error("不可回显"), { status });
+  api.authStatus = async () => {
+    if (failure === "status") throw denied(503);
+    return { ...status, auth_required: true };
+  };
+  t.mock.method(api, "authMe", async () => {
+    if (failure) throw denied(failure === "denied" ? 403 : 503);
+    return { authenticated: true, auth_required: true, actor: structuredClone(actor), user: null };
+  });
+  const reads = t.mock.method(api, "finding", async (id: string) => {
+    const detail = dispositionDetail(id, false);
+    return { ...detail, finding: { ...detail.finding, project_id: actor.project_id } };
+  });
+  const candidates = t.mock.method(api, "findingDuplicates", async () => ({ items: [{ ...target, project_id: actor.project_id }] }));
+  let session!: ReturnType<typeof useAuth>;
+  function Probe({ id }: { id: string }) {
+    session = useAuth();
+    return session.me?.authenticated ? <FindingDetailPanel findingId={id} onClose={() => {}} /> : null;
+  }
+  const render = (id: string) => act(async () => env.root.render(<MemoryRouter><AuthProvider><ConfirmDialogProvider>
+    <Probe id={id} />
+  </ConfirmDialogProvider></AuthProvider></MemoryRouter>));
+  const note = () => document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="状态备注"]');
+  const picker = () => document.querySelector<HTMLButtonElement>('[aria-label="关联原记录"]');
+  const refresh = () => act(async () => session.refresh());
+  const edit = async () => {
+    await act(async () => dispositionButton("重复（已提交）").click());
+    await act(async () => picker()!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="option"]')!.click());
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(note(), "私有草稿");
+      note()!.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+  };
+  const checkDraft = () => {
+    assert.equal(note()?.value, "私有草稿");
+    assert.match(picker()?.textContent ?? "", /原始记录/);
+  };
+  const checkCleared = () => {
+    assert.equal(note()?.value, "同一问题");
+    assert.equal(picker(), null);
+  };
+  try {
+    await render("私有记录");
+    await act(async () => session.setToken(crypto.randomUUID()));
+    await edit();
+    const textarea = note()!;
+    textarea.focus();
+    textarea.setSelectionRange(1, 3);
+    actor.scopes.reverse();
+    await refresh();
+    await refresh();
+    assert.equal(reads.mock.callCount(), 1);
+    assert.equal(candidates.mock.callCount(), 1);
+    assert.ok(document.activeElement === textarea);
+    assert.deepEqual([textarea.selectionStart, textarea.selectionEnd], [1, 3]);
+    checkDraft();
+    for (const kind of ["me", "status"] as const) {
+      failure = kind;
+      await refresh();
+      assert.match(document.body.textContent ?? "", /暂时无法确认查看权限/);
+      assert.doesNotMatch(document.body.textContent ?? "", /私有|原始记录|不可回显/);
+      assert.equal(note(), null);
+      assert.equal(picker(), null);
+      assert.doesNotMatch(JSON.stringify([localStorage, window.sessionStorage]), /私有草稿|target-a/);
+      failure = null;
+      await act(async () => dispositionButton("重新确认").click());
+      checkDraft();
+    }
+    actor.scopes = ["findings:read"];
+    await refresh();
+    assert.equal(note(), null);
+    assert.equal(picker(), null);
+    actor.scopes.push("findings:write");
+    await refresh();
+    checkCleared();
+    await edit();
+    actor.name = "另一经办人";
+    await refresh();
+    checkCleared();
+    await edit();
+    actor.project_id = "project-b";
+    await refresh();
+    checkCleared();
+    await edit();
+    await render("其他记录");
+    await render("私有记录");
+    checkCleared();
+    await edit();
+    failure = "denied";
+    await refresh();
+    assert.match(document.body.textContent ?? "", /当前无权查看此记录/);
+    failure = null;
+    await refresh();
+    checkCleared();
+    await edit();
+    await act(async () => session.setToken(""));
+    await act(async () => session.setToken(crypto.randomUUID()));
+    checkCleared();
   } finally {
     await env.cleanup();
   }
@@ -655,7 +772,7 @@ test("manual confirmed_vuln stays available regardless of technical verify statu
       writes.length = 0;
       await act(async () => env.root.render(<FindingDispositionEditor
         finding={{ ...finding("subject"), verify_status: status.value }} busy={false} note=""
-        onReadDenied={assert.fail} onNoteChange={() => {}} onChange={async value => { writes.push(value.disposition); return null; }}
+        onReadDenied={assert.fail} onPickerChange={() => {}} onNoteChange={() => {}} onChange={async value => { writes.push(value.disposition); return null; }}
       />));
       const buttons = Array.from(env.container.querySelectorAll("button"));
       const confirm = buttons.find(button => button.textContent?.trim() === "漏洞存在")!;
@@ -669,7 +786,7 @@ test("manual confirmed_vuln stays available regardless of technical verify statu
     for (const status of FINDING_VERIFY_OPTIONS) {
       await act(async () => env.root.render(<FindingDispositionEditor
         finding={{ ...finding("subject"), verify_status: status.value }} busy={true} note=""
-        onReadDenied={assert.fail} onNoteChange={() => {}} onChange={async () => null}
+        onReadDenied={assert.fail} onPickerChange={() => {}} onNoteChange={() => {}} onChange={async () => null}
       />));
       assert.ok(Array.from(env.container.querySelectorAll("button")).every(button => button.disabled));
     }

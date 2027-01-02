@@ -15,7 +15,7 @@ import { MarkdownView } from "./MarkdownView";
 import { ReportContent, ReportDownloads } from "./components/ReportContent";
 import { FindingTraceSection } from "./FindingTraceSection";
 import { FindingVerificationClose } from "./FindingVerificationClose";
-import { FindingDispositionEditor } from "./FindingDispositionEditor";
+import { FindingDispositionEditor, type DuplicateDraft } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_LABELS } from "./finding-verification";
 import { useFlashMessage } from "./use-flash-message";
 import { isAbortError, startSequentialPolling } from "./polling";
@@ -75,6 +75,8 @@ function SidebarField({ label, children }: { label: string; children: ReactNode 
   );
 }
 
+type DispositionDraft = { projectId: string; note?: string; picker?: DuplicateDraft };
+
 export function FindingDetailPanel({ findingId, onClose }: { findingId: string; onClose: () => void }) {
   const { me, permissionRevision, loading, statusError, refresh } = useAuth();
   const scope = useMemo(() => ({ findingId, permissionRevision }), [findingId, permissionRevision]);
@@ -83,7 +85,9 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const checking = loading || (permissionRevision === null && me?.authenticated);
   const forbidden = isAccessDeniedError(statusError) || denied?.scope === scope || (!checking && !canAccessAnyScope(me, ["findings:read"]));
   const unavailable = Boolean(statusError) && !isAccessDeniedError(statusError);
-  // 撤权时卸载整段详情，连同备注、交接摘要和关联选择器一起清除。
+  // 仅在当前抽屉内暂存用户输入。短暂断网时卸载私有内容，切换范围或撤权则丢弃输入。
+  const [draft, setDraft] = useState<DispositionDraft>();
+  useEffect(() => setDraft(undefined), [scope, forbidden]);
   const drawer = (
     <MotionDrawerShell aria-label="Finding 详情" maxWidthClass="max-w-[1040px]" onClose={onClose}>
       {checking || forbidden || unavailable ? (
@@ -94,7 +98,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
           <button type="button" autoFocus className="secondary-button" onClick={onClose}>关闭</button>
         </div>
       ) : <FindingDetailContent key={permissionRevision} findingId={findingId} onClose={onClose} onReadDenied={onReadDenied}
-        canDispose={canAccessAnyScope(me, ["findings:write"])} />}
+        draft={draft} setDraft={setDraft} canDispose={canAccessAnyScope(me, ["findings:write"])} />}
     </MotionDrawerShell>
   );
   return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
@@ -119,7 +123,9 @@ function dispositionError(error: unknown): string {
 
 type ReadReason = "read" | "saved" | "checkAccess";
 
-function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: {
+function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, draft, setDraft }: {
+  draft: DispositionDraft | undefined;
+  setDraft: React.Dispatch<React.SetStateAction<DispositionDraft | undefined>>;
   findingId: string;
   onClose: () => void;
   onReadDenied: (saved?: boolean) => void;
@@ -136,7 +142,8 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: 
   const [busy, setBusy] = useState(false);
   const [verificationAction, setVerificationAction] = useState<"needs_human" | "verify" | "review" | "test" | null>(null);
   const { message, flash, clear } = useFlashMessage(2800);
-  const [note, setNote] = useState("");
+  const currentDraft = draft?.projectId === detail?.finding.project_id ? draft : undefined;
+  const note = currentDraft?.note ?? detail?.finding.disposition_note ?? "";
   const [verifyReason, setVerifyReason] = useState("");
   const [comment, setComment] = useState("");
   const [linkUrl, setLinkUrl] = useState("");
@@ -163,8 +170,8 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: 
     try {
       const value = await api.finding(findingId, signal);
       if (signal.aborted || sequence !== readSequence.current) return false;
+      setDraft(previous => previous?.projectId === value.finding.project_id ? previous : undefined);
       setDetail(value);
-      if (reason !== "checkAccess") setNote(value.finding.disposition_note ?? "");
       return true;
     } catch (error) {
       if (isAbortError(error, signal)) return false;
@@ -172,7 +179,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: 
       else if (sequence === readSequence.current) setReadFailure(reason);
       return false;
     }
-  }, [findingId, onReadDenied]);
+  }, [findingId, onReadDenied, setDraft]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -180,7 +187,6 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: 
     if (document.activeElement === document.body) titleRef.current?.focus({ preventScroll: true });
     setDetail(null);
     setBusy(false);
-    setNote("");
     setHandoffFallback(null);
     void reload();
     return () => controller.abort();
@@ -234,6 +240,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: 
         note: note.trim() || undefined,
       });
       if (signal.aborted) return null;
+      setDraft(undefined);
       setDetail(current => current && { ...current, finding: { ...current.finding, ...saved } });
       if (await reload("saved")) flash("状态已更新");
       return null;
@@ -793,8 +800,10 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose }: 
               {/* ── Sidebar: like GH issue meta ── */}
               <aside className="min-w-0 px-5 py-5 sm:px-6 lg:px-4">
                 <SidebarField label="状态">
-                  {canDispose ? <FindingDispositionEditor key={f.id} finding={f}
-                    busy={busy} note={note} onNoteChange={setNote} onChange={setDisposition} onReadDenied={onReadDenied} />
+                  {canDispose ? <FindingDispositionEditor key={f.id} finding={f} busy={busy}
+                    note={note} onNoteChange={value => setDraft({ ...currentDraft, projectId: f.project_id, note: value })}
+                    picker={currentDraft?.picker} onPickerChange={picker => setDraft({ ...currentDraft, projectId: f.project_id, picker })}
+                    onChange={setDisposition} onReadDenied={onReadDenied} />
                     : <StatusBadge status={f.disposition ?? "open"} />}
                   {/* #1264：只有 confirmed_vuln 才是「人工确认」，其余处置只是最近一次人工处置；
                       技术验证照旧由 Verify 记录，两者不互相改写。 */}

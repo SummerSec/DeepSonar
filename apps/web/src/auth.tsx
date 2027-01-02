@@ -34,13 +34,14 @@ import {
   subscribeUserSessionExpired,
   withAbortableTimeout,
 } from "./auth-session";
+import { isAccessDeniedError } from "./workbench-report-polling";
 import { AUTH_STATUS_UNAVAILABLE, resolveAuthStatusReadiness } from "./auth-status";
 
 interface AuthContextValue {
   loading: boolean;
   status: AuthStatus | null;
   statusError: unknown | null;
-  /** 仅在当前身份的权限由服务端确认后提供，登录响应本身不包含权限。 */
+  /** 最近一次确认的身份和授权范围；确认失败时仍须检查 statusError。 */
   permissionRevision: number | null;
   me: AuthMe | null;
   user: PublicUser | null;
@@ -61,21 +62,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus | null>(null);
   const [statusError, setStatusError] = useState<unknown | null>(null);
   const [me, setMe] = useState<AuthMe | null>(null);
-  const [verified, setVerified] = useState<{ generation: number; revision: number } | null>(null);
+  const [verified, setVerified] = useState<{ generation: number; scope: string; revision: number } | null>(null);
   const [token, setTokenState] = useState(getLocalToken());
 
   const statusRef = useRef<AuthStatus | null>(null);
   const meRef = useRef<AuthMe | null>(null);
   const refreshSeqRef = useRef(0);
 
-  const setToken = useCallback((t: string) => {
-    setLocalToken(t);
-    setTokenState(getLocalToken());
-  }, []);
-
   const refresh = useCallback(async () => {
     const refreshId = (refreshSeqRef.current += 1);
     const snapshotBeforeStatus = captureAuthRequestSnapshot();
+    const accept = (identity: AuthMe, generation: number) => {
+      const { actor, user } = identity;
+      const scope = JSON.stringify([identity.auth_required, user?.id, actor?.type, actor?.name, actor?.role,
+        actor?.project_id, [...new Set(actor?.scopes)].sort()]);
+      setVerified(previous => previous?.generation === generation && previous.scope === scope
+        ? previous : { generation, scope, revision: refreshId });
+      meRef.current = identity;
+      setMe(identity);
+      setStatusError(null);
+    };
     try {
       // 鉴权探针没有超时会把用户永久留在「检查登录状态…」；超时后走已有错误态并提供重试。
       const st = await withAbortableTimeout(
@@ -83,10 +89,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         AUTH_STATUS_TIMEOUT_MS,
         "auth status timeout",
       );
-      if (refreshId !== refreshSeqRef.current) return;
+      if (refreshId !== refreshSeqRef.current || snapshotBeforeStatus.generation !== getAuthGeneration()) return;
       statusRef.current = st;
       setStatus(st);
-      setStatusError(null);
       if (!st.auth_required) {
         const devMe: AuthMe = {
           auth_required: false,
@@ -94,14 +99,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           actor: { type: "internal", name: "dev", role: null, scopes: ["admin"] },
           user: null,
         };
-        meRef.current = devMe;
-        setVerified({ generation: getAuthGeneration(), revision: refreshId });
-        setMe(devMe);
+        accept(devMe, snapshotBeforeStatus.generation);
         return;
       }
       const snapshot = captureAuthRequestSnapshot();
       if (!snapshot.token) {
         const unauthed: AuthMe = { auth_required: true, authenticated: false, actor: null, user: null };
+        setVerified(null);
+        setStatusError(null);
         meRef.current = unauthed;
         setMe(unauthed);
         setTokenState("");
@@ -123,13 +128,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setLocalToken("");
           }
           setTokenState(getLocalToken());
+          setVerified(null);
+          setStatusError(null);
           meRef.current = m;
           setMe(m);
           return;
         }
-        meRef.current = m;
-        setVerified({ generation: snapshot.generation, revision: refreshId });
-        setMe(m);
+        accept(m, snapshot.generation);
         setTokenState(getLocalToken());
       } catch (error) {
         if (refreshId !== refreshSeqRef.current || snapshot.generation !== getAuthGeneration()) return;
@@ -143,22 +148,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
           const unauthed: AuthMe = { auth_required: true, authenticated: false, actor: null, user: null };
           setTokenState(getLocalToken());
+          setVerified(null);
+          setStatusError(null);
           meRef.current = unauthed;
           setMe(unauthed);
           return;
         }
-        // 超时、网络故障或 5xx 等非 401 异常绝不清除当前已登录会话或本地凭据。
-        setVerified(null);
-        setStatusError(error);
-        if (!meRef.current?.authenticated) {
-          statusRef.current = null;
-          setStatus(null);
-        }
+        throw error;
       }
     } catch (error) {
       if (refreshId !== refreshSeqRef.current || snapshotBeforeStatus.generation !== getAuthGeneration()) return;
-      // /auth/status 故障绝不清除当前已登录会话；未登录初始化失败保持错误重试态。
-      setVerified(null);
+      // 临时失败仅暂停展示，直到整个身份确认成功；明确拒绝则废弃原授权范围。
+      if (isAccessDeniedError(error)) setVerified(null);
       setStatusError(error);
       if (!meRef.current?.authenticated) {
         statusRef.current = null;
@@ -170,6 +171,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
   }, []);
+
+  const setToken = useCallback((t: string) => {
+    setLocalToken(t);
+    const next = getLocalToken();
+    setTokenState(next);
+    if (next) return;
+    refreshSeqRef.current += 1;
+    setVerified(null);
+    if (statusRef.current?.auth_required === false) {
+      void refresh();
+      return;
+    }
+    const signedOut: AuthMe = { auth_required: true, authenticated: false, actor: null, user: null };
+    meRef.current = signedOut;
+    setMe(signedOut);
+    setStatusError(null);
+    setLoading(false);
+  }, [refresh]);
 
   useEffect(() => {
     if (!statusRef.current || token) {

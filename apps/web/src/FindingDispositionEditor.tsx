@@ -21,6 +21,12 @@ function dispositionActiveStyle(value: string): string {
   return "border-[var(--line-strong)] bg-[var(--surface-selected)] text-[var(--text-strong)] font-medium";
 }
 
+export type DuplicateDraft = {
+  target: string;
+  keyword: string;
+  search: { q?: string; after?: string };
+};
+
 type DispositionProps = {
   finding: FindingSummary;
   busy: boolean;
@@ -28,15 +34,17 @@ type DispositionProps = {
   onReadDenied: () => void;
 };
 
-function DuplicatePicker({ finding, busy, onChange, onReadDenied, onClose, onRetry }: DispositionProps & {
+function DuplicatePicker({ finding, busy, onChange, onReadDenied, onClose, onRetry, draft, onDraft }: DispositionProps & {
+  draft: DuplicateDraft;
+  onDraft: (value: DuplicateDraft) => void;
   onClose: () => void;
   onRetry: () => void;
 }) {
+  const { keyword, search } = draft;
   const [options, setOptions] = useState<SelectOption[] | "error" | null>(null);
-  const [target, setTarget] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [keyword, setKeyword] = useState("");
-  const [search, setSearch] = useState<{ q?: string; after?: string }>({});
+  // 恢复草稿后，目标必须仍在本次获准读取的选项中。
+  const target = Array.isArray(options) && options.some(option => option.value === draft.target) ? draft.target : "";
   const [next, setNext] = useState<string | null>(null);
   const confirm = useRef<HTMLButtonElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
@@ -46,7 +54,6 @@ function DuplicatePicker({ finding, busy, onChange, onReadDenied, onClose, onRet
   useEffect(() => {
     const controller = new AbortController();
     setOptions(null);
-    setTarget("");
     setNext(null);
     setSaveError(null);
     const request = search.q === undefined
@@ -57,11 +64,8 @@ function DuplicatePicker({ finding, busy, onChange, onReadDenied, onClose, onRet
       const choices = page.items.filter(item => item.project_id === finding.project_id && item.id !== finding.id)
         .map(item => ({ value: item.id, label: item.title, hint: [item.canvas_title, item.id.slice(0, 8)].filter(Boolean).join(" · ") }));
       // 既有关联由同项目外键保证，原记录可能不在推荐窗口内。
-      if (search.q === undefined && original && original !== finding.id) {
-        if (!choices.some(item => item.value === original)) {
-          choices.unshift({ value: original, label: "当前原记录", hint: original });
-        }
-        setTarget(original);
+      if (search.q === undefined && original && original !== finding.id && !choices.some(item => item.value === original)) {
+        choices.unshift({ value: original, label: "当前原记录", hint: original });
       }
       setOptions(choices);
       if ("next_cursor" in page && typeof page.next_cursor === "string") setNext(page.next_cursor);
@@ -82,36 +86,34 @@ function DuplicatePicker({ finding, busy, onChange, onReadDenied, onClose, onRet
     setSaveError(null);
     const error = await onChange({ disposition: "duplicate", duplicate_of: target });
     if (error) setSaveError(error);
-    else onClose();
   };
   return <div className="mt-2 space-y-2 text-[12px]">
     <form className="flex gap-2" onSubmit={event => {
       event.preventDefault();
-      if (!busy) setSearch({ q: keyword.trim() });
+      if (!busy) onDraft({ keyword, search: { q: keyword.trim() }, target: "" });
     }}>
       <input ref={searchInput} type="search" aria-label="在项目中查找原记录" placeholder="标题、位置或指纹" maxLength={200}
         className="theme-input-surface min-w-0 flex-1 rounded-lg border px-2 py-1.5" value={keyword} disabled={busy}
-        onChange={event => setKeyword(event.target.value)} />
+        onChange={event => onDraft({ ...draft, keyword: event.target.value })} />
       <button type="submit" disabled={busy} className="secondary-button">查找</button>
     </form>
     {options === null && <p role="status">正在加载关联记录…</p>}
     {options === "error" && <p role="alert">关联记录加载失败。<button type="button" className="underline" onClick={() => {
-      setSearch({ ...search });
+      onDraft({ ...draft, search: { ...search } });
       onRetry();
     }}>重新加载</button></p>}
     {Array.isArray(options) && (options.length === 0 ? <p role="status">{search.q === undefined ? "暂无推荐，可在项目中查找" : "本页没有可关联的记录"}</p>
       : <fieldset disabled={busy} className="min-w-0">
         <SearchableSelect className="flex w-full min-w-0 flex-col gap-1" label="关联原记录" placeholder="选择原记录" options={options} value={target}
-          onChange={value => { setTarget(value); setSaveError(null); }} />
+          onChange={value => { onDraft({ ...draft, target: value }); setSaveError(null); }} />
       </fieldset>)}
     {search.q !== undefined && <div className="flex justify-between">
       <button type="button" disabled={busy} onClick={() => {
-        setKeyword("");
-        setSearch({});
+        onDraft({ keyword: "", search: {}, target: original ?? "" });
         searchInput.current?.focus();
       }}>返回推荐</button>
       {next && <button type="button" disabled={busy} onClick={() => {
-        setSearch({ q: search.q, after: next });
+        onDraft({ keyword, search: { q: search.q, after: next }, target: "" });
         searchInput.current?.focus();
       }}>下一页</button>}
     </div>}
@@ -125,12 +127,14 @@ function DuplicatePicker({ finding, busy, onChange, onReadDenied, onClose, onRet
   </div>;
 }
 
-export function FindingDispositionEditor({ finding, busy, note, onNoteChange, onChange, onReadDenied }: DispositionProps & {
+export function FindingDispositionEditor({ finding, busy, note, onNoteChange, picker, onPickerChange, onChange, onReadDenied }: DispositionProps & {
   note: string;
   onNoteChange: (note: string) => void;
+  picker?: DuplicateDraft;
+  onPickerChange: (value: DuplicateDraft | undefined) => void;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
-  const [choosing, setChoosing] = useState(false);
+  const choosing = Boolean(picker);
   useEffect(() => {
     if (busy) return;
     // 禁用或卸载按钮会让焦点回到页面，用户已移到其他控件时不抢焦点。
@@ -153,9 +157,10 @@ export function FindingDispositionEditor({ finding, busy, note, onNoteChange, on
           title={option.value === "confirmed_vuln" ? confirmationHint : undefined}
           onClick={event => {
             trigger.current = event.currentTarget;
-            if (option.value === "duplicate") setChoosing(!choosing);
-            else {
-              setChoosing(false);
+            if (option.value === "duplicate") {
+              onPickerChange(choosing ? undefined : { keyword: "", target: finding.duplicate_of ?? "", search: {} });
+            } else {
+              onPickerChange(undefined);
               void onChange({ disposition: option.value });
             }
           }}
@@ -170,8 +175,8 @@ export function FindingDispositionEditor({ finding, busy, note, onNoteChange, on
         </button>;
       })}
     </div>
-    {choosing && <DuplicatePicker finding={finding} busy={busy} onChange={onChange}
-      onReadDenied={onReadDenied} onRetry={() => trigger.current?.focus()} onClose={() => setChoosing(false)} />}
+    {picker && <DuplicatePicker finding={finding} busy={busy} onChange={onChange} draft={picker} onDraft={onPickerChange}
+      onReadDenied={onReadDenied} onRetry={() => trigger.current?.focus()} onClose={() => onPickerChange(undefined)} />}
     <textarea
       disabled={busy}
       value={note}
