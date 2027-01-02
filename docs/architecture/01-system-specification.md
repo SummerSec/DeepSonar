@@ -439,7 +439,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **规范要求**：项目 Memory 和 Skill 必须保持稳定身份和不可变版本。草稿、候选和评测输入不得进入普通 Job 目录。读取时必须同时满足 Job 冻结权限与当前授权，不得复活原 Job 的 token。
   - **任务关联知识（#2053）**：按任务固定版本授权。生效版不可见时保留可读历史，不返回或检索受限元数据。固定原文不可用时明确标记，不以当前标题代替。两版详情分别加载，任一版读取失败不影响另一版。切换任务或无法重新确认权限时隐藏原有详情。
   - **任务收尾**：`submit_task_knowledge_suggestion` 对普通业务角色默认启用（可通过全局/项目 `platform_tools` 收紧关闭，`hub`/`system` 角色不可用），获授权的业务 Job 可以在原会话中提交有证据的建议。任务成功后在原画布汇总。符合条件的 Memory 直接入库，Skill 保留为候选。操作员可以单独送评，评测结果不自动发布。见[现行契约](../PROJECT_KNOWLEDGE.md)。
-  - **自动下架（#2086）**：项目管理者可通过[项目设置](09-interface-specs.md#项目知识接口752-与项目批次)覆盖闲置天数、确认采用后的负评任务数和闲置启用时间。缺省或清空的字段继承全局策略。恢复宽限期仅限全局配置。
+  - **自动下架（#2086）**：项目管理者可通过[项目设置](09-interface-specs.md#项目知识接口752-与项目批次)覆盖闲置天数、确认采用后的负评任务数和闲置启用时间。项目未设置或明确清空的字段继承全局策略。项目存量空值仍按系统默认判定，管理接口必须区分实际值及来源。修改时记录覆盖前后值和清空项。恢复宽限期仅限全局配置。
   - **显式整理**：`request_project_knowledge` 仍须校验来源、版本摘要、权限、预算、幂等和未决效果。不得通过反馈绕过准入。
   - **用后评价与下一步指引（#1774）**：实际使用后必须评价所用版本，修订不替代评价。`read_project_knowledge`（含迁移窗口只读别名 `read_project_memory`）与 `pull_skill` 在当前 Job 已授权 `record_knowledge_feedback` 时，在 `usage_ref` 旁附带非阻塞 `feedback_hint`（未授权省略，不扩权）；同时全部 Job Control API 接口（`/capabilities`、`/agent/capabilities_list`、`GET/POST /operations/:operationId` 与 4xx/5xx 拒绝响应，以及 `/openapi.json` 的 `x-deepsonar-note`）统一返回顶层 `note` 告知下一步动作（仅作操作指引，不扩权、不代替门禁，4xx/5xx 含 `repair.next_action` 时保持一致）。`record_knowledge_feedback` 仅记录反馈，返回 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，不创建整理工作。缺评不阻止业务完成；仅拉取不能证明采纳或收益。
   - **独立评测**：需要治理的非复用提案须经过 maker、六类场景各两个独立试验组、evaluator 和 reviewer，才可原子激活。共同材料须显式选择并冻结 `task_inputs`。试验不能读取评分规则或另一组输入；快照收紧工具、网络和角色预加载权限。

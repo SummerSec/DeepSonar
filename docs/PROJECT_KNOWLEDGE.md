@@ -268,9 +268,13 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
   - `knowledge_retirement_idle_days`：闲置天数门槛，整数 `1–3650`，默认 `365`；
   - `knowledge_retirement_grace_days`：下架后的保护/恢复宽限期，整数 `1–365`，默认 `30`。
 
-- **项目覆盖（#2086）**：在 `GET /projects/:id/settings`（`agents:read`）和 `PATCH /projects/:id/settings`（`agents:write`）中使用顶层 `knowledge_retirement`。两者仅返回该项目显式设置的字段，无覆盖时返回 `null`。项目限定令牌只能访问本项目。
+- **项目覆盖（#2086）**：在 `GET /projects/:id/settings`（`agents:read`）和 `PATCH /projects/:id/settings`（`agents:write`）中使用顶层 `knowledge_retirement`。两者返回项目覆盖 `knowledge_retirement`（无覆盖时为 `null`）和只读的 `effective_knowledge_retirement`。项目限定令牌只能访问本项目。
   - 仅接受 `idle_days`、`negative_tasks`、`enabled_at`，取值范围同上。启用时间使用不晚于当前时间的 UTC 毫秒时间串 `YYYY-MM-DDTHH:mm:ss.sssZ`。宽限期始终由全局设置决定。
+  - `effective_knowledge_retirement` 为每个字段返回生效值 `value` 和来源 `source`：`project` 表示项目指定，`global` 表示继承全局，`system_default` 表示全局没有有效值，`project_null` 表示项目存量空值屏蔽全局、使用系统默认。`enabled_at.provisional=true` 时，时间仅供观察，不按闲置下架。
+  - **存量空值不是清空指令。** 响应的 `knowledge_retirement` 只列有具体值的字段；只有存量空值时返回 `{}`，原样提交仍保留原值。例如，全局闲置门槛设为 30 天，项目存量记录为 `{"idle_days":null}` 时，来源为 `project_null`，仍按系统默认判定。明确提交 `{"knowledge_retirement":{"idle_days":null}}` 后才继承 30 天。
   - 省略对象或子字段时保留原值。例如 `{"knowledge_retirement":{"idle_days":30,"negative_tasks":null}}` 仅修改闲置天数、让负评门槛继承全局，保留启用时间。`{"knowledge_retirement":null}` 清空整个覆盖。清空后按当前全局配置判定，不复制全局值到项目。
+  - 读取或更新后仍保留非法存量字段时，接口返回 `400`，不回显非法值。可以明确更正或清空对应字段。短名和完整键同时存在时，读取沿用原判定顺序，修改该项时才一起替换或删除。
+  - 修改策略时，`settings.project_update` 与配置在同一事务写入。`before_json.knowledge_retirement` 和 `after_json.knowledge_retirement` 只记录上述三个字段的项目覆盖，保留原有空值，非法旧值仅记 `[非法值]`。删除的键列入 `after_json.knowledge_retirement_cleared`；清空全部后覆盖为 `null`。审计失败则整次修改回滚。
   - 未知字段、越界值、非法时间和项目级 `grace_days` 都返回 `400`。同一请求内的其他设置也不写入。设置更新不直接下架条目，反馈和周期扫描按生效策略判定。
 
 - **按版本评价、缺因拒收与建议/确认分离**：`record_knowledge_feedback` 要求非空白 `reason`（纯空白或缺失按 `KNOWLEDGE_INPUT_INVALID` / `model_correctable` 拒收，不写反馈与回执，允许换新 key 补交；已接受反馈仍禁止换 key 改写），并支持可选 `adopted` 布尔字段显式确认「本任务实际采用了该精确版本」。
