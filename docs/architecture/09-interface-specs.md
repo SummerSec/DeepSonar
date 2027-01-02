@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 管理接口的路由和字段见 [`openapi.ts`](../../apps/scheduler/src/openapi.ts)，Job Control API 的动态 OpenAPI 见 [`operations.ts`](../../apps/scheduler/src/domains/platform-api/operations.ts)。路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -328,10 +328,13 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 
 Finding 记录保持不可变历史真相：重复仅体现在查询与计数口径，不合并记录、不改写 `emit_finding` 冲突语义，也不把 `fingerprint` 升为跨任务问题身份。
 
+Web 的「重复（已提交）」可用于处置筛选。具备写权限的用户在详情展开后才读取同项目候选，选择原记录并确认后才提交。保存失败时保留选择和备注；成功后重新读取详情，历史沿用原有可见范围。更改为其他处置时不发送 `duplicate_of`。
+
 | 方法和路径 | scope | 接口边界 |
 | --- | --- | --- |
 | `GET /findings/:id/duplicates` | `findings:read` | 同项目跨 canvas 三类候选并集：`fingerprint` 精确、`location` 双向 `starts_with` 前缀、同 canvas research cluster，逐条标 `match_reason`；只读不返证据正文或凭据，显式异项目 `project_id` 返 403 `CROSS_PROJECT_DUPLICATE_QUERY`，`limit` 1–200 |
 | `GET /findings`（`fingerprint` 过滤） | `findings:read` | 逗号分隔精确匹配，用于跨 Job 同值查询，仍受项目 scope 与游标页约束 |
+| `GET /findings?group=fingerprint`（#2102） | `findings:read` | 先应用项目授权和全部筛选，再按 `(project_id, fingerprint)` 分组。每组返回 `created_at DESC, id DESC` 的首条记录，附加整数 `group_count`（匹配记录数）。按代表记录同序截取窗口或游标页，响应仍为数组或原分页结构。省略 `group` 时逐条返回，不含 `group_count`；其他分组值返回 400 |
 | `PATCH /findings/:id/disposition`（`duplicate`） | `findings:write` | `disposition=duplicate` 须提供同项目、存在且非自身的 `duplicate_of`（不可见返 400 `DUPLICATE_TARGET_NOT_FOUND`，非 duplicate 携带返 400 `DUPLICATE_TARGET_NOT_ALLOWED`）；`confirmed_vuln` 可独立于 `verify_status` 人工确认（#1264） |
 | `GET /projects/:id/findings/summary` | `findings:read` | 除记录数外返回 `distinct_by_fingerprint` / `distinct_by_cluster`（未分组按记录计）；`duplicate` 在 disposition 桶单列，不与 `refuted` / `inconclusive` 混算 |
 | `POST /projects/:id/finding-research/recluster` | `findings:write` | 项目级显式重聚类（#1725）；请求体 `{dry_run?, include_singletons?}`，缺省 `dry_run=true` 只读预览归组变化与簇内 `verify_status`/`disposition`/`severity` 冲突；显式 `dry_run=false` 在项目 advisory lock 内幂等重算 `finding_research*` 并写审计，对含相反结论（`has_opposing_verdict`）的冲突簇跳过归属改写以保留成员独立可见性，绝不修改 `findings` 表；配套离线运维脚本 `pnpm finding-research:recluster` |
