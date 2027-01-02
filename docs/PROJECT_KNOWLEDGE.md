@@ -270,12 +270,19 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 
 - **项目覆盖（#2086）**：在 `GET /projects/:id/settings`（`agents:read`）和 `PATCH /projects/:id/settings`（`agents:write`）中使用顶层 `knowledge_retirement`。两者返回项目覆盖 `knowledge_retirement`（无覆盖时为 `null`）和只读的 `effective_knowledge_retirement`。项目限定令牌只能访问本项目。
   - 仅接受 `idle_days`、`negative_tasks`、`enabled_at`，取值范围同上。启用时间使用不晚于当前时间的 UTC 毫秒时间串 `YYYY-MM-DDTHH:mm:ss.sssZ`。宽限期始终由全局设置决定。
-  - `effective_knowledge_retirement` 为每个字段返回生效值 `value` 和来源 `source`：`project` 表示项目指定，`global` 表示继承全局，`system_default` 表示全局没有有效值，`project_null` 表示项目存量空值屏蔽全局、使用系统默认。`enabled_at.provisional=true` 时，时间仅供观察，不按闲置下架。
+  - `effective_knowledge_retirement` 为每个字段返回生效值 `value` 和来源 `source`：`project` 表示项目指定，`global` 表示继承全局，`system_default` 表示全局没有有效值，`project_null` 和 `project_invalid` 分别表示扫描器选中的项目值为空或非法，仍按系统默认判定。`enabled_at.provisional=true` 时，时间仅供观察，不按闲置下架。
   - **存量空值不是清空指令。** 响应的 `knowledge_retirement` 只列有具体值的字段；只有存量空值时返回 `{}`，原样提交仍保留原值。例如，全局闲置门槛设为 30 天，项目存量记录为 `{"idle_days":null}` 时，来源为 `project_null`，仍按系统默认判定。明确提交 `{"knowledge_retirement":{"idle_days":null}}` 后才继承 30 天。
   - 省略对象或子字段时保留原值。例如 `{"knowledge_retirement":{"idle_days":30,"negative_tasks":null}}` 仅修改闲置天数、让负评门槛继承全局，保留启用时间。`{"knowledge_retirement":null}` 清空整个覆盖。清空后按当前全局配置判定，不复制全局值到项目。
-  - 读取或更新后仍保留非法存量字段时，接口返回 `400`，不回显非法值。可以明确更正或清空对应字段。短名和完整键同时存在时，读取沿用原判定顺序，修改该项时才一起替换或删除。
-  - 修改策略时，`settings.project_update` 与配置在同一事务写入。`before_json.knowledge_retirement` 和 `after_json.knowledge_retirement` 只记录上述三个字段的项目覆盖，保留原有空值，非法旧值仅记 `[非法值]`。删除的键列入 `after_json.knowledge_retirement_cleared`；清空全部后覆盖为 `null`。审计失败则整次修改回滚。
-  - 未知字段、越界值、非法时间和项目级 `grace_days` 都返回 `400`。同一请求内的其他设置也不写入。设置更新不直接下架条目，反馈和周期扫描按生效策略判定。
+  - **损坏的存量配置**：GET 仍返回 `200`。其他设置可正常读写。省略 `knowledge_retirement` 或提交 `{}` 时，原策略保持不变。只有存量配置异常时，响应才包含 `knowledge_retirement_issue`，状态为 `needs_repair`。`problems` 仅列受管字段名或下表的固定标记，`repair` 说明修正方式。响应不含非法原值或未知键名；异常项不列入可回写的覆盖，仅有异常项时返回 `{}`。
+
+    | `problems` 中的项 | 有 `agents:write` 权限时如何修正 |
+    | --- | --- |
+    | `idle_days`、`negative_tasks`、`enabled_at` | 一次提交所有异常字段的合法值，或对相应字段传 `null`。短名和完整键任一非法就标记该项。修改时一起替换或删除这两个键；此前生效值仍由原扫描器决定。 |
+    | `unknown_keys` | 提交非空的合法策略修改会移除全部未知键，保留未触及的合法字段和存量空值。例如保留已有的 30 天门槛并清除未知键，可提交 `{"knowledge_retirement":{"idle_days":30}}`。仅有未知键时也可显式清空整项。 |
+    | `invalid_structure` | 原策略不是对象。提交 `{"knowledge_retirement":null}` 清空整项并恢复全局继承，再按需设置。 |
+
+  - **操作审计**：`settings.project_update` 与策略修改在同一事务写入。`before_json.knowledge_retirement` 和 `after_json.knowledge_retirement` 保留三个受管字段的值及存量空值。任一别名非法时该项只记 `[非法值]`，未知键和非对象只记 `unknown_keys: true` 或 `invalid_structure: true`。`after_json.knowledge_retirement_cleared` 列出实际删除的字段和异常标记。审计失败则整次修改回滚。
+  - **拒绝条件**：GET 的项目 ID 或请求参数非法时返回 `400`。PATCH 新增未知字段、越界值、非法时间或项目级 `grace_days` 时返回 `400`。非空策略修改未修正全部异常字段或试图局部修改非对象时，也返回 `400` 和 `knowledge_retirement_issue`。同一请求内的其他设置也不写入。设置更新不直接下架条目，反馈和周期扫描按生效策略判定。
 
 - **按版本评价、缺因拒收与建议/确认分离**：`record_knowledge_feedback` 要求非空白 `reason`（纯空白或缺失按 `KNOWLEDGE_INPUT_INVALID` / `model_correctable` 拒收，不写反馈与回执，允许换新 key 补交；已接受反馈仍禁止换 key 改写），并支持可选 `adopted` 布尔字段显式确认「本任务实际采用了该精确版本」。
 
