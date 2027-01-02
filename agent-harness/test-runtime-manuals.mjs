@@ -136,6 +136,9 @@ function validateCatalogEntry(entry, imageKey, index) {
   if (!Array.isArray(entry.common_parameters)) fail(`${label}.common_parameters must be an array`);
   if (!Array.isArray(entry.evidence_retention) || entry.evidence_retention.length === 0) fail(`${label}.evidence_retention must be non-empty`);
   const failures = object(entry.failure_handling, `${label}.failure_handling`);
+  for (const key of Object.keys(failures)) {
+    if (!FAILURE_CATEGORIES.includes(key)) fail(`${label}.failure_handling contains unexpected key ${key}`);
+  }
   for (const category of FAILURE_CATEGORIES) text(failures[category], `${label}.failure_handling.${category}`);
   const serialized = JSON.stringify(entry);
   if (/^\s*(?:see|refer to|reference|参考|参见|详见|见)\s+base\b/im.test(serialized)) fail(`${label} delegates to base manual`);

@@ -15817,27 +15817,26 @@
           "commands": [
             "gdb"
           ],
-          "usage_scenario": "Inspect breakpoints, object lifetimes, registers, non-ASAN crashes (SIGSEGV/SIGTRAP/DCHECK/CHECK), and core dumps.",
-          "selection_basis": "Use llvm-symbolizer for symbolized ASAN stack traces and gdb when dynamic breakpoints or core-dump inspection are needed. Live ptrace attach/launch depends on container seccomp/capabilities.",
+          "usage_scenario": "Inspect binary symbols, registers, object lifetimes, non-ASAN crashes (SIGSEGV/SIGTRAP/DCHECK/CHECK), and core dumps.",
+          "selection_basis": "Use llvm-symbolizer for symbolized ASAN stack traces and gdb for offline symbol/core-dump inspection or breakpoint debugging when ptrace is permitted. Under the default reduced-privilege sandbox (drop_capabilities=[\"ALL\"], no_new_privileges=true), live ptrace launch/attach is blocked by default; offline binary/symbol/core-dump analysis works without extra privileges.",
           "prerequisites": [
             "Read the frozen job image manifest and work under the job workspace."
           ],
-          "minimal_invocation": "gdb --version",
+          "minimal_invocation": "gdb -q --batch -ex 'info functions <symbol>' <binary>",
           "common_parameters": [
-            "-ex",
-            "--args",
+            "-q",
             "--batch",
-            "-c",
-            "-p"
+            "-ex",
+            "-c <core> (offline)",
+            "--args / -p <pid> (requires ptrace)"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
           "failure_handling": {
             "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
             "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
             "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command.",
-            "permission": "If container seccomp or capabilities block ptrace under non-root execution, use offline core-dump analysis or report the sandbox permission restriction."
+            "missing_condition": "Under the default sandbox (drop_capabilities=[\"ALL\"], no_new_privileges=true), live ptrace launch/attach is unavailable unless privileges are explicitly expanded. Fall back to offline binary/symbol/core-dump analysis (-c <core>) or report the sandbox permission restriction.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
           },
           "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
           "evidence_retention": [
@@ -15848,7 +15847,7 @@
             "exit code",
             "input and output hashes"
           ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "version_limits_side_effects_cleanup": "Installed from the pinned Debian snapshot inherited from deepsonar-base (exact version not pinned). Default sandbox drops all capabilities and sets no_new_privileges=true, so live ptrace launch/attach requires an explicitly permitted environment while offline symbol/core-dump inspection works by default. Clean up temporary core dump files after retaining evidence.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },

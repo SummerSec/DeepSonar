@@ -646,7 +646,7 @@ expect(chromeSources.chromium_asan?.md5_base64 === "wTdzQ1i/s0Zm2W89UCfryw==", "
 expectDockerfileParse(chromeAsanDockerfile, "Dockerfile.agent-chrome-asan");
 expect(chromeAsanDockerfile.includes('"$TARGETARCH" != "amd64"'), "Dockerfile.agent-chrome-asan must fail closed on non-amd64 builds");
 expect(chromeAsanDockerfile.includes("llvm-symbolizer"), "Dockerfile.agent-chrome-asan must bundle llvm-symbolizer");
-expect(Boolean(chromeAsanConfig.apt?.gdb) && /\bgdb\b/.test(chromeAsanDockerfile), "deepsonar-chrome-asan must declare and install gdb");
+expect(Boolean(chromeAsanConfig.apt?.gdb) && /tools:\[[^\]]*"gdb"[^\]]*\]/.test(chromeAsanDockerfile), "deepsonar-chrome-asan must declare gdb in apt config and tool-manifest.json tools array");
 expect(chromeAsanDockerfile.includes("1739884") && chromeAsanDockerfile.includes("1794273021936579") && chromeAsanDockerfile.includes("3240291455") && chromeAsanDockerfile.includes("wTdzQ1i/s0Zm2W89UCfryw=="), "Dockerfile.agent-chrome-asan must match pinned chrome-runtime-sources.json metadata");
 expect(chromeAsanDockerfile.includes("USER deepsonar"), "Dockerfile.agent-chrome-asan must run as non-root");
 expect(chromeAsanDockerfile.includes("/opt/deepsonar/tool-manifest.json"), "Dockerfile.agent-chrome-asan must generate tool-manifest.json");

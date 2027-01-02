@@ -74,6 +74,7 @@ test("specialty image boundary injects for any role; chrome peer mobile/OH", () 
     "deepsonar-chrome-test",
     "deepsonar-chrome-audit",
     "deepsonar-chrome-fuzz",
+    "deepsonar-chrome-asan",
     "deepsonar-openharmony-test",
     "deepsonar-openharmony-audit",
     "deepsonar-openharmony-fuzz",
@@ -90,6 +91,7 @@ test("specialty image boundary injects for any role; chrome peer mobile/OH", () 
     "deepsonar-chrome-test",
     "deepsonar-chrome-audit",
     "deepsonar-chrome-fuzz",
+    "deepsonar-chrome-asan",
     "deepsonar-openharmony-test",
     "deepsonar-mobile",
     "deepsonar-reverse",
@@ -97,6 +99,9 @@ test("specialty image boundary injects for any role; chrome peer mobile/OH", () 
     assert.ok(keys.includes(key), `missing specialty policy for ${key}`);
     assert.ok(specialtyPolicyForImageKey(key)?.body.includes("role-scoped runtime evidence policy"));
   }
+  const chromeAsanPolicy = specialtyPolicyForImageKey("deepsonar-chrome-asan")?.body ?? "";
+  assert.match(chromeAsanPolicy, /\bgdb\b/);
+  assert.match(chromeAsanPolicy, /drop_capabilities=\["ALL"\].*no_new_privileges=true.*ptrace/s);
 });
 
 test("角色×镜像矩阵文档与默认 Role 镜像、专项 policy 对齐", () => {

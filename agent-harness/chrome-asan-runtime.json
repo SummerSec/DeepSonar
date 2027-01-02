@@ -33,7 +33,7 @@
   "toolsets": {
     "chrome-asan": {
       "imageKey": "deepsonar-chrome-asan",
-      "description": "Project-opt-in pinned Chromium ASAN (linux/amd64) runtime with llvm-symbolizer",
+      "description": "Project-opt-in pinned Chromium ASAN (linux/amd64) runtime with llvm-symbolizer and gdb",
       "maxSizeMiB": 7500,
       "job_resource_recommendation": {
         "memory_mib": 4096,
