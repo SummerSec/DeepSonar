@@ -31,6 +31,7 @@ import {
   buildGoalEvaluationMarkdown,
   buildGoalEvaluationOpenUI,
 } from "./components/openui-report/goal-autopilot-openui";
+import { AuthProvider } from "./auth";
 import { FindingDetailPanel } from "./FindingDetailPanel";
 
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
@@ -434,6 +435,7 @@ test("renderOfflineInteractiveReportHtml 输出零外链 HTML、转义脚本标�
 
 test("FindingDetailPanel 默认交互证据链无死按钮、支持引用跳转并可切换原始时间线", async (t) => {
   const { container, root } = await setupDom(t, `http://127.0.0.1/projects/${PROJECT_ID}/findings?finding=${FINDING_ID}`);
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
   const origFinding = api.finding;
   const origShared = api.findingSharedAssets;
   const origReports = api.findingReports;
@@ -469,7 +471,7 @@ test("FindingDetailPanel 默认交互证据链无死按钮、支持引用跳转�
         createElement(
           ConfirmDialogProvider,
           null,
-          createElement(FindingDetailPanel, { findingId: FINDING_ID, onClose: () => {} }),
+          createElement(AuthProvider, null, createElement(FindingDetailPanel, { findingId: FINDING_ID, onClose: () => {} })),
         ),
       ),
     );

@@ -89,7 +89,7 @@ async function resumeWaitingHumanHub(tx: typeof sql, canvasId: string, notificat
 export function registerFindingVerificationRoutes(app: FastifyInstance): void {
   app.get("/findings", async (req, reply) => {
     const q = req.query as Record<string, string | undefined>;
-    const filters = parseFindingQuery({ ...q, project_id: q.project_id || req.actor?.projectId });
+    const filters = parseFindingQuery({ ...q, project_id: q.project_id || req.actor?.projectId }, "list");
     const after = q.cursor ?? q.after ?? null;
     const paginated = Boolean(filters.canvas_id || after || q.limit || q.cursor);
     const cursor = after ? decodeCursor(after, "findings") : null;
@@ -98,8 +98,11 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
     }
     const limit = paginated ? pageLimit(q.limit) : FINDINGS_LIST_WINDOW;
     const globalMinSeverity = await effectiveGlobalMinVerifySeverity(sql);
-    const rows = await sql`
-      SELECT f.id, f.project_id, f.job_id, f.node_id, f.fingerprint, f.title, f.severity,
+    const grouped = filters.group === "fingerprint";
+    const matches = sql`
+      SELECT ${grouped ? sql`DISTINCT ON (f.project_id, f.fingerprint)
+             (count(*) OVER (PARTITION BY f.project_id, f.fingerprint))::int AS group_count,` : sql``}
+             f.id, f.project_id, f.job_id, f.node_id, f.fingerprint, f.title, f.severity,
              f.profile, f.category, f.tags_json, f.evidence_refs_json, f.scoring_json,
              to_char(f.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
              f.location, f.summary, f.verify_status, f.disposition, f.duplicate_of, f.disposition_note,
@@ -120,7 +123,11 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id
       LEFT JOIN finding_research r ON r.finding_id = f.id
       WHERE ${findingQueryPredicate(filters, { globalMinSeverity })}
-        AND (${cursor?.created_at ?? null}::text::timestamptz IS NULL
+      ${grouped ? sql`ORDER BY f.project_id, f.fingerprint, f.created_at DESC, f.id DESC` : sql``}`;
+    // 游标只截取代表记录，不能让上一页的组以旧成员再次出现。
+    const rows = await sql`
+      SELECT * FROM (${matches}) f
+      WHERE (${cursor?.created_at ?? null}::text::timestamptz IS NULL
           OR f.created_at < ${cursor?.created_at ?? null}::text::timestamptz
           OR (f.created_at = ${cursor?.created_at ?? null}::text::timestamptz AND f.id < ${cursor?.id ?? null}::uuid))
       ORDER BY f.created_at DESC, f.id DESC
@@ -889,6 +896,7 @@ interface FindingEvidenceTarget {
 
 interface DispositionHistoryEntry {
   disposition: string;
+  duplicate_of: string | null;
   by: string;
   at: string;
   note: string | null;
@@ -911,14 +919,20 @@ async function readHumanDispositionHistory(
     actor_id: string;
     at: Date;
     disposition: string | null;
+    duplicate_of: string | null;
     note: string | null;
     evidence_refs: unknown;
   }[]>`
-    SELECT actor_id, at, after_json->>'disposition' AS disposition,
-           after_json->>'note' AS note, after_json->'evidence_refs' AS evidence_refs
-    FROM audit_logs
-    WHERE action = 'finding.disposition' AND lower(resource_id) = ${findingId} AND project_id = ${projectId}
-    ORDER BY id DESC LIMIT 10`;
+    SELECT a.actor_id, a.at, a.after_json->>'disposition' AS disposition,
+           a.after_json->>'note' AS note, a.after_json->'evidence_refs' AS evidence_refs,
+           target.id AS duplicate_of
+    FROM audit_logs a
+    LEFT JOIN findings target ON target.project_id = a.project_id AND target.id <> ${findingId}
+      AND a.after_json->>'disposition' = 'duplicate'
+      AND target.id = CASE WHEN a.after_json->>'duplicate_of' ~* ${EVIDENCE_LINK_ID.source}
+                           THEN (a.after_json->>'duplicate_of')::uuid END
+    WHERE a.action = 'finding.disposition' AND lower(a.resource_id) = ${findingId} AND a.project_id = ${projectId}
+    ORDER BY a.id DESC LIMIT 10`;
   if (!decisions.length) return null;
   const humanRefs = new Set(decisions.flatMap((decision) => stringList(decision.evidence_refs)));
   const wanted = [...humanRefs].filter((ref) => EVIDENCE_LINK_ID.test(ref)).slice(0, 50);
@@ -944,6 +958,7 @@ async function readHumanDispositionHistory(
   }
   return decisions.map((decision) => ({
     disposition: String(decision.disposition ?? ""),
+    duplicate_of: decision.duplicate_of,
     by: decision.actor_id,
     at: decision.at.toISOString(),
     note: decision.note,

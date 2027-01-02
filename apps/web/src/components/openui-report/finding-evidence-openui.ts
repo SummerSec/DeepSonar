@@ -1,7 +1,7 @@
 import { OPENUI_REPORT_MAX_BYTES, type OpenUIReportTone, type OpenUIReportVerdict } from "@deepsonar/shared-types";
 import type { FindingDetail } from "../../api";
 import { FINDING_TRACE_GAP_LABELS } from "../../finding-handoff";
-import { FINDING_VERIFY_LABELS } from "../../finding-verification";
+import { FINDING_DISPOSITION_LABELS, FINDING_VERIFY_LABELS } from "../../finding-verification";
 import { openuiQuote, serializeOpenUIObject, truncateOpenUIText, utf8ByteLength } from "./openui-lang-encode";
 
 const FLOW_NODE_LABEL: Record<string, string> = {
@@ -218,7 +218,7 @@ function buildSourceWithRowLimit(detail: FindingDetail, flowRowLimit: number): s
 
   const summaryParts = [
     `技术验证：${verifyLabel}`,
-    `人工处置：${f.disposition || "open"}`,
+    `人工处置：${FINDING_DISPOSITION_LABELS[f.disposition || "open"] ?? "未记录"}`,
     `Verify ${detail.trace.rounds.length} 轮`,
     `流向边 ${detail.trace.flow.edges.length} 条`,
   ];

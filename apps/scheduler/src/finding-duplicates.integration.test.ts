@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
+import { z } from "zod";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -90,8 +91,60 @@ if (!testDatabaseUrl) {
       const app = Fastify({ logger: false });
       await app.register(websocket);
       routesModule.registerRoutes(app);
-      await app.ready();
+      const origin = await app.listen({ host: "127.0.0.1", port: 0 });
       closeApp = () => app.close();
+
+      // 两条同指纹记录时间相同；游标若先于分组应用，第二页会再次选中这一组。
+      await sql`UPDATE findings SET created_at = '2026-01-01 00:00:00.123456+00' WHERE id IN (${f1}, ${f2})`;
+      await sql`UPDATE findings SET created_at = '2026-01-01 00:00:00.123455+00' WHERE id = ${f3}`;
+      await sql`UPDATE findings SET created_at = '2026-01-01 00:00:00.123457+00' WHERE id = ${f4}`;
+      const read = async (path: string, authorization = headers.authorization) => {
+        const response = await fetch(origin + path, { headers: { authorization } });
+        assert.equal(response.status, 200, path);
+        return response.json();
+      };
+      const grouped = "/findings?group=fingerprint";
+      const pageWithoutCounts = (value: unknown) => z.object({ items: z.array(z.object({ id: z.string() })) }).parse(value).items.map(item => item.id);
+      const groups = z.array(z.object({ id: z.string(), fingerprint: z.string(), group_count: z.number().int() }));
+      const page = z.object({ items: groups, has_more: z.boolean(), next_cursor: z.string().nullable() });
+      const first = page.parse(await read(`${grouped}&limit=1`));
+      const [olderId, representative] = [f1, f2].sort();
+      assert.deepEqual(first.items, [{ id: representative, fingerprint: shared, group_count: 2 }]);
+      assert.equal(first.has_more, true);
+      assert.ok(first.next_cursor);
+      const second = page.parse(await read(`${grouped}&limit=1&cursor=${encodeURIComponent(first.next_cursor)}`));
+      assert.deepEqual(second.items, [{ id: f3, fingerprint: "fedcba9876543210", group_count: 1 }]);
+      assert.equal(second.has_more, false);
+      assert.equal(second.next_cursor, null);
+      const byCanvas = page.parse(await read(`${grouped}&canvas_id=${olderId === f1 ? canvasA : canvasB}&fingerprint=${shared}`));
+      assert.deepEqual(byCanvas.items, [{ id: olderId, fingerprint: shared, group_count: 1 }]);
+      assert.deepEqual(groups.parse(await read(`${grouped}&q=另一画布`)), [{ id: f2, fingerprint: shared, group_count: 1 }]);
+      assert.deepEqual(await read(`${grouped}&severity=low`), []);
+      for (const filter of [`project_id=${projectId},${otherProjectId}`, `canvas_id=${otherCanvas}`]) {
+        assert.equal((await fetch(`${origin}${grouped}&${filter}`, { headers })).status, 403);
+      }
+      assert.equal((await fetch(`${origin}/findings?group=title`, { headers })).status, 400);
+      const summaryPath = `/projects/${projectId}/findings/summary`;
+      assert.equal((await fetch(`${origin}${summaryPath}?group=fingerprint`, { headers })).status, 400);
+      assert.deepEqual(await read("/findings?group="), await read("/findings"));
+      assert.deepEqual(await read(`${summaryPath}?group=`), await read(summaryPath));
+      const search = pageWithoutCounts(await read(`/findings?project_id=${projectId}&attention_scope=all&q=安装期&limit=1`));
+      assert.deepEqual(search, [f3]);
+      const reader = generateToken();
+      await sql`INSERT INTO api_tokens (name, token_prefix, token_hash, scopes)
+        VALUES ('全局只读', ${reader.prefix}, ${reader.hash}, ${["findings:read"]})`;
+      const readOnly = `Bearer ${reader.plaintext}`;
+      const across = groups.parse(await read(`${grouped}&fingerprint=${shared}`, readOnly));
+      assert.deepEqual(across.map(row => [row.id, row.group_count]),
+        [[f4, 1], [representative, 2]], "全局读取也按项目分开计数");
+      const dispose = async (findingId: string, body: Record<string, unknown>, status: number, authorization = headers.authorization) => {
+        const response = await fetch(`${origin}/findings/${findingId}/disposition`, {
+          method: "PATCH", headers: { authorization, "content-type": "application/json" }, body: JSON.stringify(body),
+        });
+        assert.equal(response.status, status);
+        return response.json();
+      };
+      await dispose(f2, { disposition: "duplicate", duplicate_of: f1 }, 403, readOnly);
 
       const duplicates = await app.inject({ method: "GET", url: `/findings/${f1}/duplicates`, headers });
       assert.equal(duplicates.statusCode, 200, duplicates.payload);
@@ -111,30 +164,34 @@ if (!testDatabaseUrl) {
       assert.equal(limited.statusCode, 200, limited.payload);
       assert.equal((limited.json() as { items: unknown[] }).items.length, 1);
 
-      const dispose = (findingId: string, payload: Record<string, unknown>) => app.inject({
-        method: "PATCH", url: `/findings/${findingId}/disposition`, headers, payload,
-      });
-      const missingTarget = await dispose(f2, { disposition: "duplicate" });
-      assert.equal(missingTarget.statusCode, 400, missingTarget.payload);
-      assert.equal(missingTarget.json().error_code, "DUPLICATE_TARGET_REQUIRED");
-      const selfTarget = await dispose(f2, { disposition: "duplicate", duplicate_of: f2 });
-      assert.equal(selfTarget.statusCode, 400, selfTarget.payload);
-      assert.equal(selfTarget.json().error_code, "DUPLICATE_TARGET_SELF");
-      const foreignTarget = await dispose(f2, { disposition: "duplicate", duplicate_of: f4 });
-      const unknownTarget = await dispose(f2, { disposition: "duplicate", duplicate_of: randomUUID() });
-      assert.equal(unknownTarget.statusCode, 400, unknownTarget.payload);
-      assert.equal(unknownTarget.json().error_code, "DUPLICATE_TARGET_NOT_FOUND");
-      assert.equal(foreignTarget.statusCode, unknownTarget.statusCode, foreignTarget.payload);
-      assert.deepEqual(foreignTarget.json(), unknownTarget.json());
-      const notAllowed = await dispose(f3, { disposition: "accepted", duplicate_of: f1 });
-      assert.equal(notAllowed.statusCode, 400, notAllowed.payload);
-      assert.equal(notAllowed.json().error_code, "DUPLICATE_TARGET_NOT_ALLOWED");
-      const accepted = await dispose(f2, { disposition: "duplicate", duplicate_of: f1, note: "与 7349ffd9 同族" });
-      assert.equal(accepted.statusCode, 200, accepted.payload);
-      assert.equal(accepted.json().disposition, "duplicate");
-      assert.equal(accepted.json().duplicate_of, f1);
-      // 处置语义不变：不改写 verify_status
-      assert.equal(accepted.json().verify_status, "pending");
+      const missingTarget = await dispose(f2, { disposition: "duplicate" }, 400);
+      assert.partialDeepStrictEqual(missingTarget, { error_code: "DUPLICATE_TARGET_REQUIRED" });
+      const selfTarget = await dispose(f2, { disposition: "duplicate", duplicate_of: f2 }, 400);
+      assert.partialDeepStrictEqual(selfTarget, { error_code: "DUPLICATE_TARGET_SELF" });
+      const foreignTarget = await dispose(f2, { disposition: "duplicate", duplicate_of: f4 }, 400);
+      const unknownTarget = await dispose(f2, { disposition: "duplicate", duplicate_of: randomUUID() }, 400);
+      assert.partialDeepStrictEqual(unknownTarget, { error_code: "DUPLICATE_TARGET_NOT_FOUND" });
+      assert.deepEqual(foreignTarget, unknownTarget);
+      const notAllowed = await dispose(f3, { disposition: "accepted", duplicate_of: f1 }, 400);
+      assert.partialDeepStrictEqual(notAllowed, { error_code: "DUPLICATE_TARGET_NOT_ALLOWED" });
+      const accepted = await dispose(f2, { disposition: "duplicate", duplicate_of: f1, note: "同一问题" }, 200);
+      assert.partialDeepStrictEqual(accepted, { disposition: "duplicate", duplicate_of: f1, verify_status: "pending" });
+      const saved = await read(`/findings/${f2}`);
+      assert.partialDeepStrictEqual(saved, { finding: { duplicate_of: f1, disposition: "duplicate" } });
+      const marked = groups.parse(await read(`${grouped}&disposition=duplicate`));
+      assert.deepEqual(marked, [{ id: f2, fingerprint: shared, group_count: 1 }]);
+      const audit = await sql`SELECT after_json FROM audit_logs WHERE action = 'finding.disposition' AND resource_id = ${f2}`;
+      assert.equal(audit.length, 1);
+      assert.equal(audit[0]?.after_json.duplicate_of, f1);
+      assert.ok(saved && typeof saved === "object" && !("disposition_history" in saved));
+      const historyToken = generateToken();
+      await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('本项目带历史只读', ${projectId}, ${historyToken.prefix}, ${historyToken.hash}, ${["findings:read", "tasks:read"]})`;
+      const history = async () => z.object({ disposition_history: z.array(z.object({ duplicate_of: z.string().nullable() })) })
+        .parse(await read(`/findings/${f2}`, `Bearer ${historyToken.plaintext}`)).disposition_history;
+      assert.deepEqual(await history(), [{ duplicate_of: f1 }]);
+      await dispose(f2, { disposition: "duplicate", duplicate_of: f3 }, 200);
+      assert.deepEqual(await history(), [{ duplicate_of: f3 }, { duplicate_of: f1 }]);
 
       // 数据库约束兜底：duplicate 与 duplicate_of 必须成对
       await assert.rejects(
@@ -176,8 +233,9 @@ if (!testDatabaseUrl) {
       const filtered = await app.inject({ method: "GET", url: `/findings?fingerprint=${shared}`, headers });
       assert.equal(filtered.statusCode, 200, filtered.payload);
       const filteredBody = filtered.json() as unknown;
-      const filteredItems = Array.isArray(filteredBody) ? filteredBody as { id: string }[] : (filteredBody as { items: { id: string }[] }).items;
-      assert.deepEqual(filteredItems.map((item) => item.id).sort(), [f1, f2].sort());
+      assert.ok(Array.isArray(filteredBody));
+      assert.ok(filteredBody.every((item) => !("group_count" in item)));
+      assert.deepEqual(filteredBody.map((item) => item.id).sort(), [f1, f2].sort());
     } finally {
       await closeApp?.();
       await endSql?.();

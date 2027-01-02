@@ -21,17 +21,22 @@ export function FindingDispositionHistory({ history, projectId }: {
         ariaLabel="人工处置审计时间轴"
         items={history.map((entry, index) => {
           const label = DISPOSITION_OPTIONS.find((option) => option.value === entry.disposition)?.label ?? entry.disposition;
-          const hasDetails = Boolean(entry.note || entry.evidence.length > 0);
+          const original = entry.disposition === "duplicate" ? entry.duplicate_of : null;
+          const hasDetails = Boolean(original || entry.note || entry.evidence.length > 0);
           return {
             id: `${entry.at ?? index}-${index}`,
             title: label,
             actor: entry.by ?? undefined,
             timestamp: entry.at ? formatTime(entry.at) : undefined,
-            summary: entry.note ?? (entry.evidence.length > 0 ? `附加 ${entry.evidence.length} 条证据` : undefined),
+            summary: entry.note?.trim() || (original ? `原记录 ${original.slice(0, 8)}`
+              : entry.evidence.length > 0 ? `附加 ${entry.evidence.length} 条证据` : undefined),
             dotColor: entry.disposition === "confirmed_vuln" ? "var(--badge-failed)" : entry.disposition === "rejected_fp" ? "var(--badge-pending)" : "var(--accent)",
             defaultOpen: index === 0 && hasDetails,
             details: hasDetails ? (
               <div className="space-y-2">
+                {original && <Link to={`/projects/${projectId}/findings?finding=${original}`} className="text-[var(--accent)] underline">
+                  原记录 {original.slice(0, 8)}
+                </Link>}
                 {entry.note && <p className="whitespace-pre-wrap text-[12px] text-[var(--text)]">{entry.note}</p>}
                 {entry.evidence.length > 0 && (
                   <ul className="space-y-1">

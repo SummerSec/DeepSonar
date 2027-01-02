@@ -1415,7 +1415,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/projects/{id}/findings/summary",
     summary: "项目风险聚合（不受 Finding 列表窗口截断）",
-    description: "与 Finding 列表共用筛选与默认人类关注口径（按项目 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档筛选时按显式口径计算）。total 为当前筛选记录数；project_total 为活跃默认口径全量；project_all_total 为三互斥桶总和；below_threshold_count 为低于门槛原语数；excluded_or_archived_count 为已驳回/归档/确认误报数；min_verify_severity 为项目生效门槛；distinct_by_fingerprint / distinct_by_cluster 为去重口径的独立漏洞数（不合并记录）。聚合在同一数据库快照计算。",
+    description: "与 Finding 列表共用筛选与默认人类关注口径；不支持分组，非空 group 返回 400。按项目 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档筛选时按显式口径计算。total 为当前筛选记录数；project_total 为活跃默认口径全量；project_all_total 为三互斥桶总和；below_threshold_count 为低于门槛原语数；excluded_or_archived_count 为已驳回/归档/确认误报数；min_verify_severity 为项目生效门槛；distinct_by_fingerprint / distinct_by_cluster 为去重口径的独立漏洞数（不合并记录）。聚合在同一数据库快照计算。",
     scope: "findings:read",
     tags: ["Findings"],
     query: {
@@ -2707,6 +2707,10 @@ const OPS: Op[] = [
       verify_status: { type: "string" },
       disposition: { type: "string", description: `逗号分隔的处置状态：${FINDING_DISPOSITIONS.join(", ")}` },
       fingerprint: { type: "string", description: "逗号分隔的 fingerprint 精确匹配（跨 Job 身份查询，不合并记录）" },
+      group: {
+        type: "string", enum: ["fingerprint"],
+        description: "按授权范围和筛选条件选取记录，再按项目和指纹分组。每组返回 created_at、id 降序的首条 Finding，附加整数 group_count。按代表记录排序、截取窗口或游标分页。省略或留空时逐条返回，不含 group_count。",
+      },
       attention_scope: {
         type: "string",
         enum: ["default", "below_threshold", "excluded_or_archived", "all"],
@@ -2721,7 +2725,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/findings/{id}",
     summary: "Finding 完整详情与结构化验证追踪",
-    description: "project_research_features 仅显示当前来源匹配的特征计算状态/字段覆盖；权威身份不足且关系质量门未验收，不返回跨任务同问题建议。trace 仅投影同画布的结构化来源、review/test 证据、Fact/Intent 有向流、Verify 轮次与 exact Hub 关联；不从 prompt 推断关系。research / cluster_members / last_research_run 是语义去重与相对优先级，不改写 verify_status、severity 或报告门禁。derived_from_findings 为只读同项目来源发现摘要（id/title/severity/verify_status/disposition/canvas_id），严格受 findings:read 与同项目作用域约束，绝不泄露跨项目记录且不改写来源发现状态。disposition_history 给出逐次人工处置（by 和 at 分别取自该次审计的 actor_id 和 at）与该次追加的证据目标（evidence_id/artifact_id/job_id/canvas_id/statement/kind，不含原始 uri）。没有 tasks:read 时省略历史和报告 Job 的 report_input_json，并从 evidence_refs_json 和 verification_jobs[].payload_json.finding.artifact_refs 隐藏该 Finding 历次人工引用的证据。原有证据被人工再次引用时也隐藏，原证据与历史 Job 不变。",
+    description: "project_research_features 仅显示当前来源匹配的特征计算状态/字段覆盖；权威身份不足且关系质量门未验收，不返回跨任务同问题建议。trace 仅投影同画布的结构化来源、review/test 证据、Fact/Intent 有向流、Verify 轮次与 exact Hub 关联；不从 prompt 推断关系。research / cluster_members / last_research_run 是语义去重与相对优先级，不改写 verify_status、severity 或报告门禁。derived_from_findings 为只读同项目来源发现摘要（id/title/severity/verify_status/disposition/canvas_id），严格受 findings:read 与同项目作用域约束，绝不泄露跨项目记录且不改写来源发现状态。disposition_history 给出逐次人工处置（by 和 at 分别取自该次审计的 actor_id 和 at；duplicate_of 仅指向该次关联且当前仍在同项目的原记录，否则为 null）与该次追加的证据目标（evidence_id/artifact_id/job_id/canvas_id/statement/kind，不含原始 uri）。没有 tasks:read 时省略历史和报告 Job 的 report_input_json，并从 evidence_refs_json 和 verification_jobs[].payload_json.finding.artifact_refs 隐藏该 Finding 历次人工引用的证据。原有证据被人工再次引用时也隐藏，原证据与历史 Job 不变。",
     scope: "findings:read",
     tags: ["Findings"],
     query: {

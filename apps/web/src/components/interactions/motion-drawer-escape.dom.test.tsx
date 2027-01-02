@@ -6,6 +6,7 @@ import { JSDOM } from "jsdom";
 import { MemoryRouter } from "react-router-dom";
 import { api, type AuthMe, type FindingDetail } from "../../api";
 import { useCanvasSync } from "../../canvas/useCanvasSync";
+import { AuthProvider } from "../../auth";
 import { FindingDetailPanel } from "../../FindingDetailPanel";
 import { ConfirmDialogProvider, useConfirmDialog } from "../ConfirmDialog";
 import { DashboardSignalDrawer } from "../dashboard/DashboardSignalDrawer";
@@ -219,7 +220,8 @@ test("MotionDrawerShell Escape respects IME, modifiers, topmost modal, and Confi
   }
 });
 
-test("FindingDetailPanel real ConfirmDialog closes first on Escape, then closes drawer", async () => {
+test("FindingDetailPanel real ConfirmDialog closes first on Escape, then closes drawer", async (t) => {
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
   const env = setupDom();
   const { createRoot } = await import("react-dom/client");
   const root = createRoot(env.dom.window.document.getElementById("root")!);
@@ -241,7 +243,7 @@ test("FindingDetailPanel real ConfirmDialog closes first on Escape, then closes 
       root.render(
         <MemoryRouter>
           <ConfirmDialogProvider>
-            <FindingDetailPanel findingId="finding-esc-test" onClose={() => { closeCalls += 1; }} />
+            <AuthProvider><FindingDetailPanel findingId="finding-esc-test" onClose={() => { closeCalls += 1; }} /></AuthProvider>
           </ConfirmDialogProvider>
         </MemoryRouter>,
       );
@@ -331,7 +333,8 @@ test("DashboardSignalDrawer calls onClose once on Escape and yields to alertdial
   }
 });
 
-test("closing FindingDetailPanel via Escape keeps underlying useCanvasSync selection even when focus is in sidebar aside", async () => {
+test("closing FindingDetailPanel via Escape keeps underlying useCanvasSync selection even when focus is in sidebar aside", async (t) => {
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
   const env = setupDom();
   const { createRoot } = await import("react-dom/client");
   const root = createRoot(env.dom.window.document.getElementById("root")!);
@@ -416,7 +419,7 @@ test("closing FindingDetailPanel via Escape keeps underlying useCanvasSync selec
       root.render(
         <MemoryRouter>
           <ConfirmDialogProvider>
-            <CanvasWithFindingDrawer />
+            <AuthProvider><CanvasWithFindingDrawer /></AuthProvider>
           </ConfirmDialogProvider>
         </MemoryRouter>,
       );
