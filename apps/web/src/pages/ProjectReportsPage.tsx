@@ -366,6 +366,7 @@ function ReportResults({ projectId, query }: { projectId: string; query: ReportQ
                   <ReportContent
                     reportId={readingId}
                     reportKind={row.kind}
+                    taskReport={row.kind === "task_report" ? data?.tasks.find(task => task.canvas_id === row.task.canvasId)?.task_reports[0] : undefined}
                     snapshotAt={row.generatedAt ?? row.evidenceSnapshotAt}
                     findingDispositions={row.kind === "task_report" ? taskDispositionsByCanvas.get(row.task.canvasId) : undefined}
                   />

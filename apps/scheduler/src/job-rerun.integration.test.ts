@@ -705,7 +705,10 @@ if (!testDatabaseUrl) {
       // Repeated refusal preserves the frozen snapshot and creates no Attempt;
       // only an explicit settings repair permits the user's subsequent rerun.
       const staleCredentialId = randomUUID();
-      const staleConfigJob = await insertJob({ status: "failed", payload: { marker: "stale-config" } });
+      // #2107 创建时明确关闭分片。设置修复与普通恢复均不得重写原快照。
+      const previousRpcSnapshot = { ...baselineSnapshot, runtime_knobs: { ...baselineSnapshot.runtime_knobs,
+        rpc_chunking: false, rpc_chunk_bytes: 65536, rpc_max_event_bytes: 1024 * 1024 } };
+      const staleConfigJob = await insertJob({ status: "failed", snapshot: previousRpcSnapshot, payload: { marker: "stale-config" } });
       const staleConfigJobId = String(staleConfigJob.id);
       for (const currentConfig of [
         { enabled_credential_ids: [baselineCredentialId, staleCredentialId] },
@@ -724,7 +727,7 @@ if (!testDatabaseUrl) {
         }
         const [unchanged] = await sql`SELECT status, agent_snapshot_json, payload_json FROM jobs WHERE id = ${staleConfigJobId}`;
         assert.equal(unchanged.status, "failed");
-        assert.deepEqual(unchanged.agent_snapshot_json, baselineSnapshot);
+        assert.deepEqual(unchanged.agent_snapshot_json, previousRpcSnapshot);
         assert.deepEqual(unchanged.payload_json, { marker: "stale-config" });
         const [attemptCount] = await sql`SELECT count(*)::int AS count FROM job_attempts WHERE job_id = ${staleConfigJobId}`;
         assert.equal(attemptCount.count, 0);
@@ -736,13 +739,17 @@ if (!testDatabaseUrl) {
       assert.equal(repaired.statusCode, 200, repaired.payload);
       const [stillFailed] = await sql`SELECT status, agent_snapshot_json, payload_json FROM jobs WHERE id = ${staleConfigJobId}`;
       assert.equal(stillFailed.status, "failed", "settings repair must not automatically rerun a Job");
-      assert.deepEqual(stillFailed.agent_snapshot_json, baselineSnapshot, "settings repair does not rewrite a frozen Job");
+      assert.deepEqual(stillFailed.agent_snapshot_json, previousRpcSnapshot, "设置修复不得重写原快照");
       assert.deepEqual(stillFailed.payload_json, { marker: "stale-config" });
       const explicitlyRerun = await post(staleConfigJobId, "rerun-current");
       assert.equal(explicitlyRerun.statusCode, 200, explicitlyRerun.payload);
       const [repairedJob] = await sql`SELECT status, agent_snapshot_json FROM jobs WHERE id = ${staleConfigJobId}`;
       assert.equal(repairedJob.status, "pending");
       assert.equal(repairedJob.agent_snapshot_json.credential_id, baselineCredentialId);
+      assert.deepEqual(repairedJob.agent_snapshot_json.runtime_knobs, {
+        ...baselineSnapshot.runtime_knobs, timeout_sec: staleConfigJob.timeout_sec,
+        sources: { ...baselineSnapshot.runtime_knobs.sources, timeoutSec: "job" },
+      }, "明确按当前配置重跑才重新冻结传输设置，原 Job 超时仍优先");
       await sql`UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE id = ${staleConfigJobId}`;
       await sql`UPDATE projects SET config_json = '{}'::jsonb WHERE id = ${projectId}`;
 
@@ -751,12 +758,12 @@ if (!testDatabaseUrl) {
       // no longer supply model/CLI). After restoring the exact identity, the
       // same Job is re-enqueued and Dispatcher creates Attempt 2 without
       // replacing the frozen snapshot.
-      const resumeJob = await insertJob({ status: "failed", sandboxId: "old-failed-sandbox" });
+      const resumeJob = await insertJob({ status: "failed", snapshot: previousRpcSnapshot, sandboxId: "old-failed-sandbox" });
       const resumeJobId = String(resumeJob.id);
       const firstResumeAttempt = await attemptModule.createAttempt(
         sql,
         resumeJobId,
-        attemptIdentity(baselineSnapshot),
+        attemptIdentity(previousRpcSnapshot),
       );
       await attemptModule.settleAttemptTerminal(
         sql,
@@ -802,7 +809,7 @@ if (!testDatabaseUrl) {
       assert.equal(resumed.json().execution, "frozen_snapshot");
       const [resumedRow] = await sql`SELECT * FROM jobs WHERE id = ${resumeJobId}`;
       assert.equal(resumedRow.status, "pending");
-      assert.deepEqual(resumedRow.agent_snapshot_json, baselineSnapshot);
+      assert.deepEqual(resumedRow.agent_snapshot_json, previousRpcSnapshot);
       for (const field of [
         "sandbox_id",
         "lease_expires_at",

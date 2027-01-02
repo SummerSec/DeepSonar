@@ -81,9 +81,9 @@ if (testDatabaseUrl) {
       const firstAttemptId = randomUUID();
       const secondAttemptId = randomUUID();
       await sql`
-        INSERT INTO job_attempts (id, job_id, attempt_no, status, error, outcome_json, finished_at)
+        INSERT INTO job_attempts (id, job_id, attempt_no, status, error, outcome_json, state_json, finished_at)
         VALUES (${firstAttemptId}, ${leasedJobId}, 1, 'failed', 'device broker 租约失败（rig rig-1，HTTP 503）',
-                ${sql.json({ reason: "device_not_available" } as never)}, now())`;
+                ${sql.json({ reason: "  " })}, ${sql.json({ outcome: { reason: " device_not_available " } })}, now())`;
       await sql`
         INSERT INTO job_attempts (id, job_id, attempt_no, status)
         VALUES (${secondAttemptId}, ${leasedJobId}, 2, 'active')`;
@@ -129,13 +129,13 @@ if (testDatabaseUrl) {
       const provisionFailed = await read(provisionFailedJobId);
       assert.equal(provisionFailed.state, "lease_unrecorded");
       assert.doesNotMatch(String(provisionFailed.reason), /租约申请失败/);
-      assert.match(String(provisionFailed.reason), /无法判断它是否走到租约申请/);
+      assert.match(String(provisionFailed.reason), /无法确认是否申请/);
 
       const unattempted = await read(unattemptedJobId);
       assert.equal(unattempted.state, "not_attempted");
       assert.deepEqual(unattempted.attempts as unknown, []);
       assert.equal(unattempted.attempts_truncated as unknown, false);
-      assert.match(String(unattempted.reason), /租约申请未发生/);
+      assert.match(String(unattempted.reason), /未记录到租约申请/);
       assert.deepEqual(unattempted.snapshot_requirement as unknown, { roles: ["test"], transport: "hdc", rig_id: "local-sim" });
 
       const leased = await read(leasedJobId);
@@ -145,7 +145,10 @@ if (testDatabaseUrl) {
         [2, "lease_recorded_unverified"],
         [1, "acquire_failed"],
       ]);
-      assert.match(String(attempts[1]?.reason), /错误原文见本请求 attempts\[\].error/);
+      assert.equal(attempts[1]?.failure_reason, "device_not_available");
+      assert.equal(attempts[1]?.recovery, "unknown");
+      assert.match(String(attempts[1]?.reason), /设备或设备服务暂不可用，未取得租约/);
+      assert.doesNotMatch(String(attempts[1]?.reason), /attempts\[\]|device_not_available|HTTP|broker/);
       assert.match(String(leased.reason), /最新 Attempt #2/);
       assert.equal(leased.connection_result_recorded, false);
       const leases = leased.leases as Array<Record<string, unknown>>;

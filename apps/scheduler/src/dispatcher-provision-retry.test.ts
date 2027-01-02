@@ -246,26 +246,18 @@ test("#1618 预算回执必须在运行 IO 与自动 provision 重试建新 Atte
   assert.match(policy, /if \(Number\(attempts\.count\) > 1\) throw new GatewayRequestBudgetError\("GATEWAY_REQUEST_BUDGET_HISTORY_MISSING"\)/);
 });
 
-test("dispatcher failure path destroys observed sandbox before failExecution and settles agent_run before Plan advancement", () => {
+test("Dispatcher 只重试终态事务，提交后销毁已观测沙箱，再推进计划", () => {
   const dispatcher = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
   const failPath = dispatcher.slice(
-    dispatcher.indexOf("const preCleanup = !nativeStatus && handle && attemptId"),
+    dispatcher.indexOf("const settled = await commitDispatcherFailure"),
     dispatcher.indexOf("} finally {\n    stopLease?.();"),
   );
-  assert.match(failPath, /destroyObservedRuntimeBeforeFail\(sql, runner, \{ jobId, attemptId, sandboxId: handle\.sandboxId \}\)/);
-  assert.match(failPath, /finishObservedRuntimeCleanupInTx\(tx, preCleanup\)/);
-  assert.ok(
-    failPath.indexOf("destroyObservedRuntimeBeforeFail") < failPath.indexOf("txLifecycle.failExecution"),
-    "观测沙箱销毁必须在标终态前且在事务外执行",
-  );
-  assert.ok(
-    failPath.indexOf("txLifecycle.failExecution") < failPath.indexOf("finishObservedRuntimeCleanupInTx"),
-    "agent_run 结算必须在 failExecution 之后同事务执行",
-  );
-  assert.ok(
-    failPath.indexOf("finishObservedRuntimeCleanupInTx") < failPath.indexOf("advancePlanTaskAfterTerminalJob"),
-    "agent_run 结算必须在推进 Plan 之前完成，避免误判 unknown_external_effect",
-  );
+  const commit = failPath.indexOf("}));\n    settlementPending = false;");
+  const destroy = failPath.indexOf("await destroyObservedRuntime(");
+  assert.ok(failPath.indexOf("txLifecycle.failExecution") > 0);
+  assert.ok(failPath.indexOf("txLifecycle.failExecution") < failPath.indexOf("recordPendingTerminalCloseout("));
+  assert.ok(failPath.indexOf("recordPendingTerminalCloseout(") < commit && commit < destroy);
+  assert.ok(destroy < failPath.indexOf("await defaultConvergeTerminalJob("));
   // pre-launch 失败仅在 agentRunExternalStarted=false 且持活动执行锁时结清 agent_run 为 never_started
   assert.match(failPath, /if \(!nativeStatus && !agentRunExternalStarted && agentRunEffectId && attemptId\)/);
   assert.ok(

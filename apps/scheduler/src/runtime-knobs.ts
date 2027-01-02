@@ -1,3 +1,5 @@
+import { PI_RPC_CHUNK_BYTES_DEFAULT, PI_RPC_CHUNK_MIN_BYTES, PI_RPC_HARD_MAX_BYTES, piRpcMaxEventBytes, type PiRpcLimits } from "@deepsonar/runtime-sandbox";
+import { z } from "zod";
 import { config } from "./config.js";
 import { resolveJobStallSec, resolveJobShellCommandTimeoutSec } from "./domains/job-lifecycle/stall-policy.js";
 
@@ -84,8 +86,42 @@ export function resolveSandboxModelRetryMaxAttempts(frozenRetries: unknown): str
   return "1";
 }
 
+const piRpcSchema = z.object({
+  rpc_chunking: z.boolean(),
+  rpc_chunk_bytes: z.number().int().min(PI_RPC_CHUNK_MIN_BYTES).max(PI_RPC_CHUNK_BYTES_DEFAULT),
+  rpc_max_event_bytes: z.number().int().min(1024 * 1024).max(PI_RPC_HARD_MAX_BYTES),
+});
+
+/** 新建或明确按当前配置重跑时冻结传输设置。普通恢复继续使用原快照。 */
+function freezePiRpcLimits(env: NodeJS.ProcessEnv): PiRpcLimits {
+  const enabled = env.DEEPSONAR_PI_RPC_CHUNKING?.trim().toLowerCase() ?? "";
+  const bytes = env.DEEPSONAR_PI_RPC_CHUNK_BYTES?.trim();
+  if (!["", "1", "true", "on", "0", "false", "off"].includes(enabled)) throw new Error("PI_RPC_CHUNKING_INVALID");
+  if (bytes && !/^\d+$/u.test(bytes)) throw new Error("PI_RPC_CHUNK_SIZE_INVALID");
+  const parsed = piRpcSchema.safeParse({
+    rpc_chunking: !["0", "false", "off"].includes(enabled),
+    rpc_chunk_bytes: bytes ? Number(bytes) : PI_RPC_CHUNK_BYTES_DEFAULT,
+    rpc_max_event_bytes: piRpcMaxEventBytes(env),
+  });
+  if (!parsed.success) throw new Error("PI_RPC_CHUNK_SIZE_INVALID");
+  return parsed.data;
+}
+
+/** 历史快照没有分片授权。只要出现任一字段，就必须整组有效。 */
+function parsePiRpcLimits(value: unknown) {
+  if (value && typeof value === "object" && Object.keys(piRpcSchema.shape).some(key => Object.hasOwn(value, key))) {
+    return piRpcSchema.safeParse(value);
+  }
+}
+
+export function frozenPiRpcLimits(knobs: unknown): PiRpcLimits | undefined {
+  const result = parsePiRpcLimits(knobs);
+  if (result && !result.success) throw new Error("PI_RPC_FROZEN_LIMITS_INVALID");
+  return result?.data;
+}
+
 /** Frozen onto `agent_snapshot_json.runtime_knobs` so the next Job sees current DB values. */
-export interface FrozenRuntimeKnobs {
+export interface FrozenRuntimeKnobs extends Partial<PiRpcLimits> {
   gateway_model_retries?: number;
   stall_sec: number;
   job_token_max_requests: number;
@@ -402,8 +438,9 @@ export function resolveRuntimeKnobs(input: {
   };
 }
 
-export function freezeRuntimeKnobs(resolved: ResolvedRuntimeKnobs): FrozenRuntimeKnobs {
+export function freezeRuntimeKnobs(resolved: ResolvedRuntimeKnobs, options: { env?: NodeJS.ProcessEnv } = {}): FrozenRuntimeKnobs {
   return {
+    ...freezePiRpcLimits(options.env ?? process.env),
     gateway_model_retries: resolveDefaultGatewayModelRetries(),
     stall_sec: resolved.stallSec,
     job_token_max_requests: resolved.jobTokenMaxRequests,
@@ -423,6 +460,10 @@ export function missingFrozenKnobFields(snapshot: unknown): string[] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return ["agent_snapshot_json.runtime_knobs"];
   const value = raw as Record<string, unknown>;
   const missing: string[] = [];
+  const rpc = parsePiRpcLimits(value);
+  if (rpc && !rpc.success) {
+    for (const issue of rpc.error.issues) missing.push(`agent_snapshot_json.runtime_knobs.${String(issue.path[0])}`);
+  }
   if (value.gateway_model_retries !== undefined
     && parseOptionalBoundedInt(value.gateway_model_retries, 0, GATEWAY_MODEL_RECOVERY_LIMIT) === undefined) {
     missing.push("agent_snapshot_json.runtime_knobs.gateway_model_retries");
@@ -451,6 +492,8 @@ export function frozenRuntimeKnobsFromSnapshot(snapshot: unknown): FrozenRuntime
   const raw = (snapshot as Record<string, unknown>).runtime_knobs;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw as Record<string, unknown>;
+  const rpc = parsePiRpcLimits(value);
+  if (rpc && !rpc.success) return null;
   const retries = parseOptionalBoundedInt(value.gateway_model_retries, 0, GATEWAY_MODEL_RECOVERY_LIMIT);
   if (value.gateway_model_retries !== undefined && retries === undefined) return null;
   const stallSec = parseOptionalBoundedInt(value.stall_sec, RUNTIME_KNOB_BOUNDS.stallSec.min, RUNTIME_KNOB_BOUNDS.stallSec.max);
@@ -480,6 +523,7 @@ export function frozenRuntimeKnobsFromSnapshot(snapshot: unknown): FrozenRuntime
     return null;
   }
   return {
+    ...rpc?.data,
     ...(retries === undefined ? {} : { gateway_model_retries: retries }),
     stall_sec: stallSec,
     job_token_max_requests: jobTokenMaxRequests,

@@ -1,4 +1,5 @@
 import { VerificationMetadataChange } from "./verify-metadata.js";
+import { ProjectKnowledgeRetirementPatch, ProjectKnowledgeRetirementResponse } from "./settings-validation.js";
 /**
  * DeepSonar HTTP API OpenAPI 3 文档（机器可读 schema）。
  * 端点：GET /openapi.json、GET /schema（同源）、GET /schema.md（人类可读摘要）。
@@ -8,7 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
 import {
-  DeviceLeaseReleaseResponse, HumanRequestGuidance, LLM_PROVIDER_PROTOCOLS, MAX_PROVIDER_CONCURRENCY,
+  AttemptFailureCode, AttemptRecovery, DeviceLeaseReleaseResponse, HumanRequestGuidance, LLM_PROVIDER_PROTOCOLS, MAX_PROVIDER_CONCURRENCY,
   SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody,
   RuntimeToolRequestStatusSchema, SupportToolRequestBody, SupportToolRequestResponse,
 } from "@deepsonar/shared-types";
@@ -34,6 +35,13 @@ import {
   WAITING_CATEGORIES,
   WAITING_CLASSIFICATION_STATUSES,
 } from "./domains/job-control/recovery-diagnostics.js";
+
+const AttemptDiagnosticProperties = {
+  failure_reason: { type: "string", nullable: true, enum: [...AttemptFailureCode.options, null],
+    description: "单次执行的结构化失败分类。other 表示现有记录未确认具体原因，非失败执行为 null。" },
+  recovery: { type: "string", nullable: true, enum: [...AttemptRecovery.options, null],
+    description: "重试方式与执行结果分别记录。准备重试和准入延期为 auto_provision_retry，auto_retry 包括有调度证据的重试、布尔交接标记与同次原因一致的验证回落，以及有调度器成功审计且精确绑定直接后继的原生只读摘要续做。交接证据冲突或缺失时不推断已交接。人工重跑必须有指向本次失败与直接后继的审计。尚未记录到后续执行为 none，有后续执行但来源未确认为 unknown，非失败执行为 null。" },
+};
 
 const TaskContractFeedbackSchema = {
   type: "object",
@@ -705,6 +713,56 @@ function listTimeQuery(field: string) {
 
 const FINDING_REPORT_DOWNLOAD_SCOPE = "单项报告需要 findings:read。若该 Finding 有人工引用，且该版冻结输入含这些引用或无法核实，还需 tasks:read，否则返回 403。";
 
+const RetirementSource = {
+  type: "string", enum: ["project", "project_null", "project_invalid", "global", "system_default"],
+  description: "project 为项目指定值，project_null 和 project_invalid 分别表示项目存量空值和非法值按系统默认判定，global 为继承全局，system_default 为全局未提供有效值。",
+};
+const RetirementThreshold = {
+  type: "object", required: ["value", "source"], additionalProperties: false,
+  properties: { value: { type: "integer" }, source: RetirementSource },
+};
+const RetirementIssue = {
+  type: "object", readOnly: true, additionalProperties: false, required: ["status", "problems", "repair"],
+  description: "仅当存量下架配置损坏时返回。只标明受影响的受管字段或异常类别，不包含未知键名和非法值。",
+  properties: {
+    status: { type: "string", enum: ["needs_repair"] },
+    problems: { type: "array", minItems: 1, uniqueItems: true, items: {
+      type: "string", enum: ["idle_days", "negative_tasks", "enabled_at", "unknown_keys", "invalid_structure"],
+    } },
+    repair: { type: "string", description: "人工修正方式及清空范围。" },
+  },
+};
+const ProjectSettingsResponses = {
+  "400": {
+    description: "项目 ID 或请求参数无效。存量下架配置异常时仍返回 200 和修正提示。",
+    content: { "application/json": { schema: ErrorSchema } },
+  },
+  "200": {
+    type: "object", required: ["knowledge_retirement", "effective_knowledge_retirement"], additionalProperties: true,
+    properties: {
+      knowledge_retirement: {
+        ...z.toJSONSchema(ProjectKnowledgeRetirementResponse, { target: "openapi-3.0" }),
+        description: "只返回有具体值且所有别名都合法的项目覆盖。无覆盖时为 null，仅含存量空值或异常项时为 {}。存量空值来源为 project_null。",
+      },
+      knowledge_retirement_issue: RetirementIssue,
+      effective_knowledge_retirement: {
+        type: "object", readOnly: true, additionalProperties: false, required: ["idle_days", "negative_tasks", "enabled_at"],
+        properties: {
+          idle_days: RetirementThreshold,
+          negative_tasks: RetirementThreshold,
+          enabled_at: {
+            type: "object", additionalProperties: false, required: ["value", "source", "provisional"],
+            properties: {
+              value: { type: "string", format: "date-time" }, source: RetirementSource,
+              provisional: { type: "boolean", description: "为 true 时启用时间仅供观察，不据此按闲置下架。" },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
 const OPS: Op[] = [
   ...PROGRAM_ELIGIBILITY_OPERATIONS,
   ...FINDING_RELATION_OPERATIONS,
@@ -768,11 +826,12 @@ const OPS: Op[] = [
           opensandbox: {
             type: "object",
             additionalProperties: false,
-            required: ["level", "domain", "ready"],
+            required: ["level", "ready", "error", "checkedAt"],
             properties: {
               level: { type: "string", enum: ["ok", "error", "unconfigured", "skipped"] },
-              domain: { type: "string" },
-              ready: { type: "boolean" },
+              ready: { type: "boolean", description: "管理面可用且创建和上传熔断未阻止试派。跳过 OpenSandbox 时为真。" },
+              error: { type: ["string", "null"], description: "管理面探针的固定失败码，区分超时、HTTP 状态码、响应格式、配置和连接失败。" },
+              checkedAt: { type: ["string", "null"], format: "date-time", description: "最近一次检查完成时间。未检查时为 null。" },
               upload_circuit: { type: "object", additionalProperties: true },
               create_circuit: {
                 type: "object",
@@ -1170,7 +1229,25 @@ const OPS: Op[] = [
                   },
                 },
                 findings: { type: "object" },
-                jobs: { type: "object" },
+                jobs: {
+                  type: "object",
+                  properties: {
+                    failure_reasons: {
+                      type: "array", description: "近七个上海日历日结束的失败执行，按结构化失败码统计。",
+                      items: { type: "object", properties: {
+                        key: { type: "string", enum: AttemptFailureCode.options }, count: { type: "integer", minimum: 0 },
+                      } },
+                    },
+                    manual_recovery: {
+                      type: "object", required: ["manual_rerun", "recovered", "ratio"],
+                      properties: {
+                        manual_rerun: { type: "integer", minimum: 0, description: "人工重跑且直接后继成功的失败执行数" },
+                        recovered: { type: "integer", minimum: 0, description: "仅计人工重跑或平台自动恢复（含验证交接及原生只读摘要续做）来源明确且直接后继成功的失败执行数" },
+                        ratio: { type: "number", nullable: true, description: "manual_rerun / recovered，无符合条件的样本时为 null，不能按 0% 展示" },
+                      },
+                    },
+                  },
+                },
               },
             },
           },
@@ -2266,6 +2343,12 @@ const OPS: Op[] = [
         type: "object",
         required: ["human_request", "human_continuation"],
         properties: {
+          attempts: {
+            type: "array", description: "按执行序号倒序排列，诊断与设备绑定使用同一来源。",
+            items: { type: "object", properties: {
+              id: { type: "string", format: "uuid" }, attempt_no: { type: "integer" }, ...AttemptDiagnosticProperties,
+            } },
+          },
           gateway_stream_diagnostic: {
             type: "object", nullable: true,
             description: "同一次执行末次主请求的只读观测。仅跳过已确认的观察记忆请求，身份不明或审计无法唯一匹配时返回未知。HTTP 为网关所见，可能已由适配器转换。排队信号不能证明请求受理、执行、计费或允许重试。",
@@ -2278,7 +2361,7 @@ const OPS: Op[] = [
           },
           device_binding: {
             type: "object",
-            description: "#1211 设备绑定诊断：区分未声明需求、申请未发生、角色无需设备、已申请但未记录租约、设备失败码导致的申请失败、非设备 provision 失败的可疑未记录、有租约但无连接结果，并按 Attempt 分档（最多 20 个 Attempt、32 条租约，超出显式截断）。acquire_failed 只认 job_attempts.outcome_json.reason 里的设备失败码，不从「Attempt 失败」反推调用过 broker；lease_unrecorded 覆盖 job_attempts.status 中除 active 外的全部终态（succeeded/failed/timeout/orphan/cancelled/interrupted/unknown）与带错误记录的无租约情形，终态原因不复读原文。只读投影，不申请租约、不改调度判断；connection_result_recorded 为 false 时不得解释为连接失败。",
+            description: "#1211 设备绑定诊断：区分未声明需求、尚无执行记录、角色无需设备、申请进度未确认、设备申请失败、申请结果未记录及有租约但无连接结果，并按 Attempt 分档（最多 20 个 Attempt、32 条租约，超出显式截断）。acquire_failed 只认同次执行的结构化设备失败码（优先 outcome_json.reason，缺失时读取 state_json.outcome.reason），不从「Attempt 失败」反推调用过 broker；lease_unrecorded 覆盖 job_attempts.status 中除 active 外的全部终态（succeeded/failed/timeout/orphan/cancelled/interrupted/unknown）与带错误记录的无租约情形，终态原因不复读原文。只读投影，不申请租约、不改调度判断；connection_result_recorded 为 false 时不得解释为连接失败。",
             properties: {
               state: { type: "string", enum: ["not_declared", "not_attempted", "not_applying", "attempted_no_lease", "acquire_failed", "lease_unrecorded", "lease_recorded_unverified"] },
               reason: { type: "string" },
@@ -2290,12 +2373,11 @@ const OPS: Op[] = [
               leases_truncated: { type: "boolean" },
               attempts: {
                 type: "array", maxItems: 20,
-                description: "最近 20 个 Attempt 的独立分档（按 attempt_no 倒序）：顶层 state 跟随最新 Attempt；分档判定用全量租约计数，不依赖 32 条显示窗口。error 不在同一处复读，失败原因跟随本请求 attempts[].error。",
+                description: "最近 20 个 Attempt 的独立分档（按 attempt_no 倒序）：顶层 state 跟随最新 Attempt；分档判定用全量租约计数，不依赖 32 条显示窗口。不复读错误原文。",
                 items: { type: "object", properties: {
                   attempt_id: { type: "string", format: "uuid" },
                   attempt_no: { type: "integer", nullable: true },
-                  recovery: { type: "string", nullable: true, enum: ["auto_provision_retry", "manual_rerun", "none", "unknown", null],
-                    description: "失败轮次的恢复来源。后续已有轮次但缺少按次证据时为 unknown，非失败轮次为 null。" },
+                  ...AttemptDiagnosticProperties,
                   state: { type: "string", enum: ["not_declared", "not_attempted", "not_applying", "attempted_no_lease", "acquire_failed", "lease_unrecorded", "lease_recorded_unverified"] },
                   reason: { type: "string" },
                   leases: { type: "array", maxItems: 32, items: { type: "object" } },
@@ -2586,6 +2668,14 @@ const OPS: Op[] = [
     summary: "使用旧冻结快照重新执行（同 Job、新 Attempt）",
     description:
       "仅 failed/timeout/orphan/waiting_human。导入时由活动状态归档的 cancelled Job 返回 409 JOB_IMPORTED_READONLY，不可续跑。可恢复的导入 Job 仍须过当前治理 admission；身份漂移或当前配置无法解析时返回 409 SNAPSHOT_STALE，并提示调用 rerun-current。成功时保留画布和旧 Attempt/effect，清理执行元数据并原子转 pending。响应含 provenance。",
+    scope: "jobs:control",
+    tags: ["Jobs"],
+  },
+  {
+    method: "post",
+    path: "/jobs/{id}/rerun",
+    summary: "按创建时的冻结快照人工重跑",
+    description: "与 resume 共用快照、终态、预算和权限校验。成功入队时审计绑定最新失败执行与预期后继序号。保留历史执行和外部效果。",
     scope: "jobs:control",
     tags: ["Jobs"],
   },
@@ -3166,7 +3256,7 @@ const OPS: Op[] = [
             knowledge_retirement_grace_days: { type: ["integer", "null"], minimum: 1, maximum: 365, description: "知识自动下架后的保护/可恢复宽限期（天）；null 回退默认 30" },
             traffic_audit_retention_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "流量审计全局默认保留天数（1–3650）；null 回退默认 30 天，保留期内不设大小上限，仅影响新采集记录" },
           },
-          description: "全局规则。maxGlobalJobs / maxJobsPerProject 缺省为 null（不限），maxConcurrentProvisioning 缺省为 2（未存覆盖的旧部署升级后亦按 2 生效；显式 null 或 PROVISION_CONCURRENCY=unlimited 为不限），三项均接受 null（不限）或 1–1000 整数、拒绝 0；knowledge_retirement_* 与 traffic_audit_retention_days 仅限全局配置，项目设置拒绝；stallSec / jobTokenMaxRequests 为 0–上限（0=不限制）；shellCommandTimeoutSec 为 10–10800 秒单条 Shell 命令超时（仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用）；auditTimeoutSec / verifyTimeoutSec / provisionTimeoutSec 为配置中心第一批；maxConcurrentJobs 只能写在项目设置。",
+          description: "全局规则。maxGlobalJobs / maxJobsPerProject 缺省为 null（不限），maxConcurrentProvisioning 缺省为 2（未存覆盖的旧部署升级后亦按 2 生效；显式 null 或 PROVISION_CONCURRENCY=unlimited 为不限），三项均接受 null（不限）或 1–1000 整数、拒绝 0；knowledge_retirement_grace_days 与 traffic_audit_retention_days 仅限全局配置；其余知识下架字段可在项目设置顶层 knowledge_retirement 中按短名覆盖；stallSec / jobTokenMaxRequests 为 0–上限（0=不限制）；shellCommandTimeoutSec 为 10–10800 秒单条 Shell 命令超时（仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用）；auditTimeoutSec / verifyTimeoutSec / provisionTimeoutSec 为配置中心第一批；maxConcurrentJobs 只能写在项目设置。",
         },
       },
     },
@@ -3231,7 +3321,7 @@ const OPS: Op[] = [
       "409": { description: "暂停原因不一致，未解除", content: { "application/json": { schema: ErrorSchema } } },
     },
   },
-  { method: "get", path: "/projects/{id}/settings", summary: "项目规则与 Agent 配置", description: "credential_ids_configured 表示 enabled_credential_ids 是否显式收紧；false 时数组为空但范围动态继承项目可访问凭据，读取不写入配置。", scope: "agents:read", tags: ["Settings"] },
+  { method: "get", path: "/projects/{id}/settings", summary: "项目规则与 Agent 配置", description: "credential_ids_configured 表示 enabled_credential_ids 是否显式收紧；false 时数组为空但范围动态继承项目可访问凭据，读取不写入配置。", scope: "agents:read", tags: ["Settings"], responses: ProjectSettingsResponses },
   {
     method: "get",
     path: "/readiness",
@@ -3265,9 +3355,27 @@ const OPS: Op[] = [
     description: "在同一事务中锁项目行及被引用凭据，校验保留和新增账号引用均存在、active 且对项目可见；省略模型字段也不能绕过。失效引用返回 400 provider_credential_allowlist_stale，配置不变。缺键不收紧，显式 [] 禁止所有凭据；不自动删除白名单键。缺省/回退模型须与缺省账号配置自洽。",
     scope: "agents:write",
     tags: ["Settings"],
+    responses: {
+      ...ProjectSettingsResponses,
+      "400": {
+        description: "请求校验失败、旧镜像策略、凭据引用失效或下架策略修正不完整。整次修改不写入；存量下架异常不阻断其他设置更新。",
+        content: { "application/json": { schema: {
+          ...ErrorSchema,
+          properties: {
+            ...ErrorSchema.properties, code: { type: "string" },
+            issues: InvalidPayloadResponse.content["application/json"].schema.properties.issues,
+            knowledge_retirement_issue: RetirementIssue,
+          },
+        } } },
+      },
+    },
     body: {
       type: "object",
       properties: {
+        knowledge_retirement: {
+          ...z.toJSONSchema(ProjectKnowledgeRetirementPatch, { target: "openapi-3.0", io: "input" }),
+          description: "项目知识自动下架覆盖。idle_days 为闲置天数，negative_tasks 为确认采用后给出负评的独立根任务数，enabled_at 为不晚于当前时间的 UTC 启用时间（YYYY-MM-DDTHH:mm:ss.sssZ）。省略或传 {} 保留原值（含存量 null），字段传 null 删除该项并继承全局，整个对象传 null 清空全部覆盖。非空策略修改必须同时修正所有非法字段，并移除全部未知键；非对象配置只能显式整项清空。宽限期 grace_days 仅限全局。",
+        },
         enabled_agent_clis: { type: "array", minItems: 1, items: { type: "string", enum: ["pi", "dsh"] } },
         enabled_credential_ids: { type: "array", items: { type: "string", format: "uuid" }, description: "显式收紧凭据范围；省略不改变，空数组禁止所有凭据。" },
         default_agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "仅跨CLI候选的明确偏好；null清除" },

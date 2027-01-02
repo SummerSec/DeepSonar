@@ -299,6 +299,24 @@ export const JobStatus = z.enum([
 ]);
 export type JobStatus = z.infer<typeof JobStatus>;
 
+/** 失败投影与监控标签只接受调度器的有限分类，不能带入错误原文。 */
+export const AttemptFailureCode = z.enum([
+  "egress_port_conflict", "sandbox_start_failed", "provision_retry", "provision_timeout",
+  "provision_admission_deferred", "runtime_image_not_ready", "device_not_authorized", "device_not_available",
+  "platform_completion_blocked", "platform_handler_failed", "credential_in_business_data",
+  "context_window_exceeded", "pi_stream_truncated", "event_payload_control_characters",
+  "reaper_timeout", "reaper_stall", "reaper_inflight_tool_stalled", "lease_expired", "scheduler_restart",
+  "task_contract_blocked", "provision_effect_unknown", "platform_status_summary_interrupted_after_claim",
+  "pty_recovery_execution_unauthorized", "gateway_request_budget_invalid", "gateway_request_budget_history_missing",
+  "platform_recovery_stop", "platform_recovery_deadline", "platform_recovery_exhausted",
+  "plan_objective_stopped", "completion_repair_exhausted", "repair_token_exhausted", "repair_deadline_exhausted",
+  "deterministic_verify_fallback",
+  "exception", "timeout", "orphan", "other",
+]);
+export type AttemptFailureCode = z.infer<typeof AttemptFailureCode>;
+export const AttemptRecovery = z.enum(["auto_provision_retry", "auto_retry", "manual_rerun", "none", "unknown"]);
+export type AttemptRecovery = z.infer<typeof AttemptRecovery>;
+
 /** 调度器效果账本与 Web 展示共用的外部操作种类。 */
 export const EFFECT_KINDS = [
   "provision",

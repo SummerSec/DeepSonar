@@ -449,6 +449,7 @@ export function ReportPanel({
           hasOpenUI={hasOpenUI}
           openuiSourceKind={s.openui_source ?? null}
           reportKind="task_report"
+          taskReport={report}
           snapshotAt={s.generated_at ?? report.updated_at}
           findingDispositions={findingDispositions}
           onOpenFinding={onOpenFinding}

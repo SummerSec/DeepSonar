@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import test from "node:test";
+import { asSqlExecutor } from "./db-types.js";
 import { contentSha256 } from "./domains/plan-protocol/criterion-model.js";
 import { createPlanExecutionFixture, executionObjective } from "./plan-execution-test-fixture.js";
 
@@ -146,16 +147,14 @@ test("Plan v2 rejects unretained/mismatched outputs, unauthorized partial routes
       assert.equal((await h.state(f.canvas)).plan_execution.stop_reason, `task_${status}`);
     }
 
-    // Dispatcher pre-fail cleanup settles observed `agent_run` atomically in the fail tx
-    // so Plan records accurate `task_failed` + `stopped_job_id` instead of false `unknown_external_effect`,
-    // while an actual destroy failure still preserves `unknown_external_effect`.
+    // 失败终态已提交，计划仍须等沙箱清理结果再区分 task_failed 与 unknown_external_effect。
     {
-      const [{ recordRuntimeProcessEvidence }, { destroyObservedRuntimeBeforeFail, finishObservedRuntimeCleanupInTx }, attempts, { createSqlJobLifecycleApplication }, { lockContinuationBudget }] = await Promise.all([
+      const [{ recordRuntimeProcessEvidence }, { destroyObservedRuntime }, attempts, { createSqlJobLifecycleApplication, recordPendingTerminalCloseout }, { defaultConvergeTerminalJob }] = await Promise.all([
         import("./runtime-process-evidence.js"),
         import("./runtime-process-cleanup.js"),
         import("./domains/job-attempt/index.js"),
-        import("./domains/job-lifecycle/application.js"),
-        import("./domains/job-control/continuation-budget.js"),
+        import("./domains/job-lifecycle/index.js"),
+        import("./reaper.js"),
       ]);
       for (const destroySucceeds of [true, false]) {
         const f = await h.fixture(), p = h.proposal(f, [h.task("single", f.root)]);
@@ -176,20 +175,21 @@ test("Plan v2 rejects unretained/mismatched outputs, unauthorized partial routes
             websocket_error: null, connection_lifetime_ms: 500, host_kill_requested: false, close_requested: false },
           cleanup: { outcome: "confirmed", http_status: 200, requested_at: new Date().toISOString(), completed_at: new Date().toISOString() },
         });
-        const preCleanup = await destroyObservedRuntimeBeforeFail(h.sql, {
-          destroy: async () => { if (!destroySucceeds) throw new Error("destroy failed"); },
-        }, { jobId: child, attemptId: runtime.attempt, sandboxId });
-        assert.ok(preCleanup);
-        assert.equal(preCleanup.outcome, destroySucceeds ? "confirmed" : "destroy_failed");
-        await h.sql.begin(async (txRaw) => {
-          const tx = txRaw as unknown as typeof h.sql;
+        const failed = await h.sql.begin(async (txRaw) => {
+          const tx = asSqlExecutor(txRaw);
           await h.core.lockCanvasForConvergence(tx, f.canvas);
-          await lockContinuationBudget(tx, child, false);
           const row = await createSqlJobLifecycleApplication(tx).failExecution(child, runtime.attempt, "OPENSANDBOX_PTY_TRANSPORT_ERROR", { reason: "runtime_error" });
           assert.ok(row);
-          await finishObservedRuntimeCleanupInTx(tx, preCleanup);
-          await h.core.advancePlanTaskAfterTerminalJob(tx, child);
+          await recordPendingTerminalCloseout(tx, {
+            jobId: child, terminalAt: String(row.terminal_at), terminalStatus: "failed", reason: "dispatcher_failure", isPlatformStop: false, sandboxId,
+          });
+          return row;
         });
+        const confirmed = await destroyObservedRuntime(h.sql, {
+          destroy: async () => { if (!destroySucceeds) throw new Error("受控销毁失败"); },
+        }, { jobId: child, attemptId: runtime.attempt, sandboxId });
+        assert.equal(confirmed, destroySucceeds);
+        await defaultConvergeTerminalJob(failed, "failed", false, "dispatcher_failure");
         const execution = (await h.state(f.canvas)).plan_execution;
         if (destroySucceeds) {
           assert.equal(execution.stop_reason, "task_failed");

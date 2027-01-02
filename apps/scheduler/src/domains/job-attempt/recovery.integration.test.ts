@@ -1637,6 +1637,36 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       );
     });
 
+    await t.test("#2197 定向恢复决策失效后只能用新版本重提，重读旧回执不能恢复旧事件", async () => {
+      const { computeHubDecisionRevision } = await import("../hub-orchestration/decision-revision.js");
+      const f = await setup();
+      await effect(f, "shared_asset_deliver:2197", "shared_asset_deliver", "unknown");
+      await observe(f);
+      assert.equal(await queue(f), true);
+      const { hub, post } = await runHub(f);
+      const id = String(hub.id);
+      const state = await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId);
+      assert.ok(state);
+      const staleKey = randomUUID();
+      const proposal = { recovery: decisionFor(state, "reconcile_effects"), expected_revision: await computeHubDecisionRevision(sql, f.canvasId, id) };
+      const saved = await post(proposal, staleKey);
+      assert.equal(saved.statusCode, 200, saved.body);
+      await sql`INSERT INTO canvas_nodes(canvas_id,node_type,title,verification_status) VALUES(${f.canvasId},'fact','外部记录','unverified')`;
+      const rejected = await completion.recordCompletionProposal({
+        db: sql, jobId: id, projectId: f.projectId, snapshotDigest: controlInputDigest(hub.agent_snapshot_json),
+        key: randomUUID(), revision: 0, rawInput: { summary: "核对本轮恢复决定。" },
+        prepare: async () => ({ statusCode: 200, body: { completion_prepared: true, hub_event_id: staleKey, expected_revision: proposal.expected_revision } }),
+      });
+      assert.equal(rejected.body.error_code, "hub_decision_revision_conflict");
+      assert.doesNotMatch(JSON.stringify(rejected.body.repair), /operations\/graph_query/);
+      const revised = { ...proposal, expected_revision: await computeHubDecisionRevision(sql, f.canvasId, id) };
+      const accepted = await post(revised);
+      assert.equal(accepted.statusCode, 200, accepted.body);
+      assert.deepEqual((await post(proposal, staleKey)).json(), saved.json());
+      assert.equal((await post(revised)).json().error_code, "PLAN_DECISION_ALREADY_ACCEPTED");
+      await assert.rejects(core.ingestEvent(id, { v: 1, type: "hub_decision", event_id: staleKey, payload: proposal }), /已失效/);
+    });
+
     await t.test("#1782 directed recovery Hub with expected_revision preserves settlement_digest and settles hub_decision + done", async () => {
       const { computeHubDecisionRevision } = await import("../hub-orchestration/decision-revision.js");
       const { parseHubDecisionPayload } = await import("../../graph.js");

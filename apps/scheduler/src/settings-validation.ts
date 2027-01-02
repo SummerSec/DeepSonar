@@ -226,6 +226,9 @@ const GlobalRules = BaseRules.superRefine((rules, ctx) => {
 });
 export const GlobalRulesPatch = GlobalRules.superRefine(validateProviderLimits);
 export const ProjectRulesPatch = RulesPatch.superRefine((rules, ctx) => {
+  if (Object.hasOwn(rules, "knowledge_retirement")) {
+    ctx.addIssue({ code: "custom", path: ["knowledge_retirement"], message: "请使用项目设置顶层的 knowledge_retirement" });
+  }
   for (const key of GLOBAL_ONLY_RULE_KEYS) {
     if (Object.hasOwn(rules, key)) {
       ctx.addIssue({ code: "custom", path: [key], message: `${key} 属于全局调度上限，不能在项目设置中修改` });
@@ -239,14 +242,20 @@ export const ProjectEnvironmentBody = z.object({
 }).strict();
 
 const boundedKnowledgeRetireInt = (bound: { min: number; max: number }) =>
-  z.number().int().min(bound.min).max(bound.max).nullable().optional();
+  z.number().int().min(bound.min).max(bound.max);
 
-const knowledgeRetireEnabledAt = z.string()
-  .refine((value) => isValidRetirementEffectiveAt(value), {
-    message: "knowledge_retirement_enabled_at 必须是 null 或不晚于当前时间的 UTC ISO-8601 时间串",
-  })
-  .nullable()
-  .optional();
+const idleDays = boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.idleDays);
+const negativeTasks = boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.negativeTasks);
+const knowledgeRetireEnabledAt = z.string().refine((value) => isValidRetirementEffectiveAt(value), {
+  message: "knowledge_retirement_enabled_at 必须是 null 或不晚于当前时间的 UTC ISO-8601 时间串",
+});
+
+// 响应只列出有具体值的项目覆盖。存量空值的生效来源单独返回。
+export const ProjectKnowledgeRetirementResponse = z.object({
+  idle_days: idleDays.optional(),
+  negative_tasks: negativeTasks.optional(),
+  enabled_at: knowledgeRetireEnabledAt.optional(),
+}).strict().nullable();
 
 /**
  * 项目级知识淘汰覆盖（`projects.config_json.knowledge_retirement`，#1321）。
@@ -254,16 +263,22 @@ const knowledgeRetireEnabledAt = z.string()
  * 宽限期（`grace_days`）始终全局、在项目级拒绝。
  */
 export const ProjectKnowledgeRetirementOverrideBody = z.object({
-  idle_days: boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.idleDays),
-  negative_tasks: boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.negativeTasks),
-  enabled_at: knowledgeRetireEnabledAt,
-  knowledge_retirement_idle_days: boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.idleDays),
-  knowledge_retirement_negative_tasks: boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.negativeTasks),
-  knowledge_retirement_enabled_at: knowledgeRetireEnabledAt,
+  idle_days: idleDays.nullish(),
+  negative_tasks: negativeTasks.nullish(),
+  enabled_at: knowledgeRetireEnabledAt.nullish(),
+  knowledge_retirement_idle_days: idleDays.nullish(),
+  knowledge_retirement_negative_tasks: negativeTasks.nullish(),
+  knowledge_retirement_enabled_at: knowledgeRetireEnabledAt.nullish(),
 }).strict();
+
+// 受管入口只写短名，存量配置的完整键仍由读侧和升级预检校验。
+export const ProjectKnowledgeRetirementPatch = ProjectKnowledgeRetirementOverrideBody.pick({
+  idle_days: true, negative_tasks: true, enabled_at: true,
+}).nullable();
 
 export const SettingsPatchBody = z.object({
   rules: ProjectRulesPatch.optional(),
+  knowledge_retirement: ProjectKnowledgeRetirementPatch.optional(),
   finding_protocol: FindingProtocolConfig.nullable().optional(),
   /** 真实设备接入（#495）项目级 opt-in；null = 清除（默认关）。 */
   device_access_enabled: z.boolean().nullable().optional(),

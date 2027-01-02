@@ -21,6 +21,8 @@ export interface PlatformRuntimeHandlerContext {
   /** Host-only phases; commit only restores validated done state after durable receipt. */
   completionPhase?: "prepare" | "commit" | "abort";
   completionAttemptId?: string;
+  /** 只在版本冲突拒绝回执提交后，按原事件释放对应的决策。 */
+  invalidatedHubEventId?: string;
   /** Host-only Plan receipt phases; never dispatched from a receipt lookup. */
   planPhase?: "resolve" | "validate" | "prepare" | "commit" | "abort";
   planAttemptId?: string;

@@ -14,7 +14,9 @@ test("AppShell reads the scheduler version and requests startup progress only wi
   assert.match(shell, /rail-version-link/);
   assert.match(shell, /formatHealthOpenSandbox/);
   assert.match(shell, /health\.opensandbox/);
-  assert.match(shell, /调度器在线/);
+  assert.doesNotMatch(shell, /openSandbox\??\.domain|<redacted>/);
+  assert.doesNotMatch(shell, /调度器在线/);
+  assert.equal(shell.match(/title=\{statusTitle\}/g)?.length, 2);
   assert.match(shell, /target="_blank"/);
   assert.match(shell, /rel="noreferrer noopener"/);
 });

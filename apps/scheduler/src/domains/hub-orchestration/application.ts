@@ -1,7 +1,8 @@
 import { asSqlExecutor } from "../../db-types.js";
 import { asJsonRecord } from "../../json-record.js";
 import { frozenRuntimeKnobsFromSnapshot } from "../../runtime-knobs.js";
-import { ControlInputError } from "../../control-input.js";
+import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "../../control-input.js";
+import { strictUnsettledEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 import { planContext, readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/index.js";
 import { extractDispatchPrompt } from "../../job-dispatch-prompt.js";
@@ -323,10 +324,10 @@ export function createHubOrchestrationApplication(
   async function maybeTriggerHub(
     tx: HubOrchestrationTransaction,
     job: HubJobRecord | undefined,
-    options: HubTriggerOptions = {},
+    options: HubTriggerOptions & { revisionRetryKey?: string } = {},
   ): Promise<void> {
     if (!job?.canvas_id) return;
-    if (!shouldConsiderHubTrigger(job.type, options)) return;
+    if (!options.revisionRetryKey && !shouldConsiderHubTrigger(job.type, options)) return;
 
     const canvasId = job.canvas_id as string;
     const projectId = job.project_id as string | undefined;
@@ -374,7 +375,7 @@ export function createHubOrchestrationApplication(
       LIMIT 1`;
     if (activeHub.length > 0) return;
 
-    if (options.idleWake) {
+    if (options.idleWake || options.revisionRetryKey) {
       if (await hasActiveRunnableJobs(tx, canvasId, (job.id as string) ?? null)) return;
     } else if (options.completionRecovery) {
       const other = await tx`SELECT id FROM jobs WHERE canvas_id=${canvasId} AND type<>'hub_reason'
@@ -505,6 +506,7 @@ export function createHubOrchestrationApplication(
         canvas_id: canvasId,
         agent_snapshot_json: snapshot as never,
         type: "hub_reason",
+        ...(options.revisionRetryKey ? { ingress_key: options.revisionRetryKey } : {}),
         priority: ports.fixedPriorityForJob({ type: "hub_reason", purpose: "hub" }),
         payload_json: {
           ...hubPayload,
@@ -562,6 +564,31 @@ export function createHubOrchestrationApplication(
     );
   }
 
+  async function retryConflictingHub(tx: HubOrchestrationTransaction, job: HubJobRecord) {
+    if (!job.id || !job.project_id || !job.canvas_id) return;
+    const reason = CONTROL_INPUT_ERROR_CODES.hubDecisionRevisionConflict;
+    const prefix = `${reason}:`;
+    const key = `${prefix}${job.id}`;
+    // 画布锁内只认最近一次执行的结构化原因。不重放原决策、定向恢复授权或未结算的效果。
+    const [source] = await tx`SELECT j.ingress_key FROM jobs j
+      WHERE j.id=${String(job.id)} AND j.canvas_id=${String(job.canvas_id)} AND j.project_id=${String(job.project_id)}
+        AND j.type='hub_reason' AND j.status='failed' AND j.payload_json->'trigger'->>'kind' IS DISTINCT FROM 'completion_recovery'
+        AND (SELECT a.outcome_json->>'reason' FROM job_attempts a WHERE a.job_id=j.id ORDER BY attempt_no DESC LIMIT 1)=${reason}
+        AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.project_id=j.project_id AND r.ingress_key=${key})
+        AND NOT EXISTS (SELECT 1 FROM job_attempt_effects e JOIN jobs owner ON owner.id=e.job_id
+          WHERE owner.canvas_id=j.canvas_id AND ${strictUnsettledEffectConditionSql(asSqlExecutor(tx))})`;
+    if (!source) return;
+    if (source.ingress_key?.startsWith(prefix)) {
+      const convergence = await ports.readCanvasConvergence(tx, String(job.canvas_id));
+      if (convergence.hub_paused || convergence.auto_stopped) return;
+      await ports.patchCanvasConvergence(tx, String(job.canvas_id), {
+        auto_stopped: true, paused_reason: reason, paused_at: new Date().toISOString(),
+      });
+      return;
+    }
+    await maybeTriggerHub(tx, job, { revisionRetryKey: key, trigger: { kind: reason, after_job_id: job.id } });
+  }
+
   async function advanceCanvasAfterTerminalJob(
     tx: HubOrchestrationTransaction,
     job: HubJobRecord,
@@ -599,6 +626,7 @@ export function createHubOrchestrationApplication(
               AND origin.canvas_id = ${canvasId}
               AND r.status = 'pending'
               AND r.requirements_json->>'eligibility' = 'waiting_evidence'`;
+          if (terminalStatus === "failed") await retryConflictingHub(nested, job);
           return;
         }
 
