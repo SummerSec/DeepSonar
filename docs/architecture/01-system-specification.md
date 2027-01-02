@@ -411,6 +411,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 ### FR-CAP-006 Plan 协议的当前边界
 
 - **规范要求**：新执行只接收当前 Plan v2，v1 不可变历史只读。目标区分 `origin`（`user` | `scheduler_default`）与独立开关 `require_operator_attestation`：授权用户以 CAS 定义或接管 objective、完成策略、有限 lifetime 预算与签收要求；无持久化目标且无损坏键/历史 v1 时，Scheduler 按冻结输入与项目规则确定性派生 `origin=scheduler_default`、`require_operator_attestation=false` 默认目标供 Hub 自主启用。模型路线必须绑定当前版本，不得改变目标或重置计数。依赖任务必须复用现有 Hub Intent admission 与 Job/Attempt/effect，先核对实际成功 Attempt、来源及留存输出。PlanResult 和输出关联不得取得语义完成 authority。
+- **预检复用（#2199）**：写事务复用 Plan 任务快照前必须核对各任务已选账号与上游模型的冷却状态。失效后必须重新准入，只有原同模型池中重新通过授权、绑定和容量检查的账号才能替代。无合规账号时返回可修正的拒绝并回滚整批提交。
 - **决策来源**：#775 / #1589；[ADR-0012](adr/0012-plan-v2-execution.md)、[ADR-0030](adr/0030-plan-v2-autonomous-dag-and-attestation-gate.md)；模型提案、内核预算与可选操作员完成判据分责。
 - **实现状态**：v2 objective CAS、内核默认目标派生与自主启用、`require_operator_attestation` 独立签收门开关、多轮路线、累计预算、依赖/输出校验、停止原因及持久接纳回执已接线；当前 owner/Canvas/项目与 Plan 身份一致的 continue 语义事件以字符串消费水位防止终态/重启重计，活动或 ready 工作延后评估，新事件仍计数，来源不一致 fail closed；执行投影的 complete/completed 只表达工程路线输出条件，`require_operator_attestation=true` 时任务完成要求完整当前正向操作员判据和来源读取，`require_operator_attestation=false` 时 DAG 完成后允许 Hub 恢复普通 `submit_hub_decision` 响应 Verify 补证或收口并继续受既有 Verify/报告硬门约束。
 
