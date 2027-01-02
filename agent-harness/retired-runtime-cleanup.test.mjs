@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 
@@ -61,19 +61,32 @@ test("deploy build scripts do not reference retired ClickHouse images or Dockerf
   const registry = JSON.parse(readFileSync(new URL("deploy/runtime-image-registry.json", root), "utf8"));
   const registryKeys = registry.images.map((img) => img.image_key).sort();
   const shContent = readFileSync(new URL("deploy/prepare-runtime-images.sh", root), "utf8");
-  const shKeys = [...shContent.matchAll(/^prepare_builtin\s+"[^"]+"\s+"(deepsonar-[^"]+)"/gm)].map((m) => m[1]).sort();
+  const shBuiltinBlock = shContent.match(/const builtinKeys = new Set\(\[([\s\S]*?)\]\);/)?.[1] ?? "";
+  const shBuiltinKeys = [...shBuiltinBlock.matchAll(/"(deepsonar-[^"]+)"/g)].map((m) => m[1]).sort();
+  const shEntries = [...shContent.matchAll(/^prepare_builtin\s+"[^"]+"\s+"(deepsonar-[^"]+)"\s+"[^"]+"\s+"\$ROOT\/(deploy\/Dockerfile\.[^"]+)"/gm)]
+    .map((m) => [m[1], m[2]]);
+  const shDockerfiles = Object.fromEntries(shEntries);
+  const shKeys = shEntries.map(([key]) => key).sort();
+
   const ps1Content = readFileSync(new URL("deploy/prepare-runtime-images.ps1", root), "utf8");
   const imageMapBlock = ps1Content.match(/function Get-ImageMap[\s\S]*?\$map = @\{(\s*"deepsonar-[\s\S]*?)\}/)?.[1] ?? "";
   const ps1MapKeys = [...imageMapBlock.matchAll(/"(deepsonar-[^"]+)"\s*=/g)].map((m) => m[1]).sort();
   const dockerfilesBlock = ps1Content.match(/\$dockerfiles = @\{([\s\S]*?)\}/)?.[1] ?? "";
-  const ps1DockerfileKeys = [...dockerfilesBlock.matchAll(/"(deepsonar-[^"]+)"\s*=/g)].map((m) => m[1]).sort();
+  const ps1Entries = [...dockerfilesBlock.matchAll(/"(deepsonar-[^"]+)"\s*=\s*"([^"]+)"/g)].map((m) => [m[1], m[2]]);
+  const ps1Dockerfiles = Object.fromEntries(ps1Entries);
+  const ps1DockerfileKeys = ps1Entries.map(([key]) => key).sort();
   const buildOrderBlock = ps1Content.match(/\$buildOrder = @\(([\s\S]*?)\)/)?.[1] ?? "";
   const ps1BuildOrderKeys = [...buildOrderBlock.matchAll(/"(deepsonar-[^"]+)"/g)].map((m) => m[1]).sort();
 
-  assert.deepEqual(shKeys, registryKeys, "prepare-runtime-images.sh must match runtime-image-registry.json");
+  assert.deepEqual(shBuiltinKeys, registryKeys, "prepare-runtime-images.sh builtinKeys must match runtime-image-registry.json");
+  assert.deepEqual(shKeys, registryKeys, "prepare-runtime-images.sh prepare_builtin must match runtime-image-registry.json");
   assert.deepEqual(ps1MapKeys, registryKeys, "prepare-runtime-images.ps1 Get-ImageMap must match runtime-image-registry.json");
   assert.deepEqual(ps1DockerfileKeys, registryKeys, "prepare-runtime-images.ps1 $dockerfiles must match runtime-image-registry.json");
   assert.deepEqual(ps1BuildOrderKeys, registryKeys, "prepare-runtime-images.ps1 $buildOrder must match runtime-image-registry.json");
+  for (const key of registryKeys) {
+    assert.equal(ps1Dockerfiles[key], shDockerfiles[key], `Dockerfile mapping drift for ${key}`);
+    assert.ok(existsSync(new URL(ps1Dockerfiles[key], root)), `missing Dockerfile for ${key}: ${ps1Dockerfiles[key]}`);
+  }
 
   const baseArgCond = ps1Content.match(/if \(([^)]+)\)\s*\{\s*\r?\n\s*\$baseRef =/)?.[1] ?? "";
   for (const pattern of ["deepsonar-openharmony-*", "deepsonar-chrome-*", "deepsonar-mobile", "deepsonar-reverse"]) {

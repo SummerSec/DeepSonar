@@ -115,7 +115,7 @@ test("pwsh parser accepts prepare-runtime-images.ps1 and DryRun Build covers off
     t.skip("pwsh/powershell is not installed on this runner");
     return;
   }
-  const prepareScriptPath = path.join(path.dirname(scriptPath), "prepare-runtime-images.ps1");
+  const prepareScriptPath = join(dirname(scriptPath), "prepare-runtime-images.ps1");
   const parse = `
     $errs = $null
     $null = [System.Management.Automation.Language.Parser]::ParseFile(${JSON.stringify(prepareScriptPath)}, [ref]$null, [ref]$errs)
@@ -134,8 +134,24 @@ test("pwsh parser accepts prepare-runtime-images.ps1 and DryRun Build covers off
   assert.equal(dryRun.status, 0, dryRun.stdout + dryRun.stderr);
   const combined = dryRun.stdout + dryRun.stderr;
   assert.doesNotMatch(combined, /deepsonar-clickhouse-/i);
-  assert.match(combined, /deepsonar-mobile/);
-  assert.match(combined, /deepsonar-reverse/);
+  assert.doesNotMatch(combined, /Dockerfile not found/i);
+  const registry = JSON.parse(readFileSync(join(dirname(scriptPath), "runtime-image-registry.json"), "utf8"));
+  for (const image of registry.images) {
+    const key = image.image_key;
+    assert.match(
+      combined,
+      new RegExp(`dry-run: docker build --file .+ --tag ${key}:local\\b`),
+      `expected dry-run docker build line for ${key}`,
+    );
+  }
+  assert.match(
+    combined,
+    /dry-run: docker build --file .*Dockerfile\.agent-mobile --tag deepsonar-mobile:local --build-arg BASE_IMAGE=deepsonar-base:local\b/,
+  );
+  assert.match(
+    combined,
+    /dry-run: docker build --file .*Dockerfile\.agent-reverse --tag deepsonar-reverse:local --build-arg BASE_IMAGE=deepsonar-base:local\b/,
+  );
 });
 
 function runFunctions(t, script, options = {}) {
