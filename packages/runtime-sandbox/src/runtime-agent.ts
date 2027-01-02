@@ -29,7 +29,7 @@ import { StdinClosedBeforeWriteError, assertWorkspaceWritePath, shellQuote, type
 import { PiRpcDriver } from "./pi-rpc-driver.js";
 import { PiLengthRecovery, PI_LENGTH_RECOVERY_MESSAGE, PI_LENGTH_COMPACTION_INSTRUCTIONS,
   piRecoveryGuardReason, type PiRecoveryAction, type RuntimeModelBudget } from "./pi-length-recovery.js";
-import { PI_RPC_SENDER_PATH, PiRpcChunkAssembler, isPiRpcChunkFrame, piRpcSenderSource, piRpcSliceBytes, type PiRpcLimits } from "./pi-rpc-chunking.js";
+import { PI_RPC_SENDER_PATH, PiRpcChunkAssembler, PiRpcSenderErrors, isPiRpcChunkFrame, piRpcSenderSource, piRpcSliceBytes, type PiRpcLimits } from "./pi-rpc-chunking.js";
 import { createStdinCloseKiller } from "./runtime-stdin-close.js";
 import { PiObservationalMemoryTextRedactor } from "./pi-observational-memory.js";
 import { redactPiObservationalMemory, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
@@ -1438,11 +1438,13 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
             void exec.kill("output_capture_failure").catch((err) => warnSwallowedError("runtime-agent", "kill_on_chunk_timeout", err));
           } })
         : undefined;
+      const senderErrors = piChunks ? new PiRpcSenderErrors() : undefined;
       try {
         for await (const chunk of exec) {
           await streamCheckpoint();
           if (chunk.type === "stderr") {
             const stderrChunk = chunk.chunk ?? "";
+            senderErrors?.push(stderrChunk);
             attemptStderrTail = (attemptStderrTail + stderrEvidence.push(stderrChunk)).slice(-2000);
             if (omEnabled || piMainBudgetEnabled) {
               extensionLoadTail += stderrChunk;
@@ -1753,10 +1755,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         piChunks?.dispose();
       }
       attemptStderrTail = (attemptStderrTail + stderrEvidence.flushPending()).slice(-2000);
-      // 主动关闭 stdin 后仍须保留发送端发现的截断和超限，不能按正常退出结算。
-      if (piChunks && attemptExitCode !== 0) {
-        fatalOutputError ??= /PI_RPC_SENDER_ERROR:(PI_RPC_[A-Z_]+)/u.exec(attemptStderrTail)?.[1];
-      }
+      // 只在发送进程异常退出时采信本轮标记，独立于跨轮共享的脱敏证据预算。
+      if (attemptExitCode !== 0) fatalOutputError ??= senderErrors?.last;
       if (adapter.outputMode === "plain-final" && !processError) {
         const plainResult = normalizePlainFinalOutput(
           stdoutBuffer,

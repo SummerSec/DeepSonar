@@ -25,6 +25,36 @@ export function piRpcSliceBytes(limits: PiRpcLimits): number {
   return Math.min(limits.rpc_chunk_bytes, Math.floor((limits.rpc_max_event_bytes - 128) / 4) * 3);
 }
 
+const SENDER_ERROR_PREFIX = "PI_RPC_SENDER_ERROR:";
+const SENDER_ERRORS = ["PI_RPC_MESSAGE_TOO_LARGE", "PI_RPC_CHUNK_TOO_MANY_PARTS", "PI_RPC_TRUNCATED_FRAME", "PI_RPC_SENDER_FAILED"] as const;
+const SENDER_LINES = SENDER_ERRORS.flatMap(code => ["\n", "\r\n"].map(eol => ({ code, line: SENDER_ERROR_PREFIX + code + eol })));
+
+/** 每个进程只保留仍可能匹配的固定行和位置，不缓存 stderr 原文。 */
+export class PiRpcSenderErrors {
+  private candidates = SENDER_LINES;
+  private offset = 0;
+  last?: typeof SENDER_ERRORS[number];
+
+  push(chunk: string): void {
+    for (let start = 0; start < chunk.length;) {
+      const lf = chunk.indexOf("\n", start);
+      const end = lf < 0 ? chunk.length : lf + 1;
+      if (this.candidates.length) {
+        const next = this.offset + end - start;
+        this.candidates = this.candidates.filter(({ line }) =>
+          next <= line.length && chunk.startsWith(line.slice(this.offset, next), start));
+        this.offset = next;
+      }
+      if (lf < 0) return;
+      // 候选行自带换行符，只有整行相等才会在 LF 处留下候选。
+      if (this.candidates[0]) this.last = this.candidates[0].code;
+      this.candidates = SENDER_LINES;
+      this.offset = 0;
+      start = end;
+    }
+  }
+}
+
 /** 单独运行在沙箱中。stdin 和 stderr 直通 Pi，stdout 等上一帧写完再读，保留子进程退出失败。 */
 export function piRpcSenderSource(limits: PiRpcLimits): string {
   if (!Number.isSafeInteger(limits.rpc_max_event_bytes) || limits.rpc_max_event_bytes < 1024 * 1024
@@ -42,7 +72,7 @@ const [cli, ...args] = process.argv.slice(2);
 let child, closed, failure;
 function fail(error) {
   if (failure) return;
-  const allowed = ['PI_RPC_MESSAGE_TOO_LARGE', 'PI_RPC_CHUNK_TOO_MANY_PARTS', 'PI_RPC_TRUNCATED_FRAME'];
+  const allowed = ${JSON.stringify(SENDER_ERRORS)};
   failure = error instanceof Error && allowed.includes(error.message) ? error.message : 'PI_RPC_SENDER_FAILED';
   if (child?.pid && child.exitCode === null && child.signalCode === null) {
     try { child.kill('SIGKILL'); } catch { /* 清理失败不能覆盖原错误。 */ }
@@ -115,7 +145,8 @@ else if (Number.isInteger(signum) && !failure) process.exitCode = 128 + signum;
 else fail();
 if (failure) {
   process.exitCode ||= 1;
-  process.stderr.write('PI_RPC_SENDER_ERROR:' + failure + '\n');
+  // Pi 可能没有为最后一条诊断换行，发送端标记必须独占一行。
+  process.stderr.write('\n${SENDER_ERROR_PREFIX}' + failure + '\n');
 }
 `;
 }

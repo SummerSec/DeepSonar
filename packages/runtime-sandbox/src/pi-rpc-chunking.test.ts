@@ -70,7 +70,7 @@ test("发送端保留 Pi 收到的终止信号，不把信号退出误报成普�
   assert.equal(send(Buffer.alloc(0), 65536, "SIGKILL").status, 137);
 });
 
-const senderFailure = "PI_RPC_SENDER_ERROR:PI_RPC_SENDER_FAILED\n";
+const senderFailure = "\nPI_RPC_SENDER_ERROR:PI_RPC_SENDER_FAILED\n";
 
 test("发送端启动失败只报固定错误，不泄露命令路径或未处理拒绝", () => {
   const result = send(Buffer.alloc(0), 65536, 0, { missing: true });
@@ -133,7 +133,7 @@ test("发送端完整帧正常退出，截断时仍保留子进程非零退出�
   assert.equal(ok.stdout.toString(), "{}\n");
   const truncated = send(Buffer.from("{"), 65536, 23);
   assert.equal(truncated.status, 23);
-  assert.equal(truncated.stderr.toString(), "PI_RPC_SENDER_ERROR:PI_RPC_TRUNCATED_FRAME\n");
+  assert.equal(truncated.stderr.toString(), "\nPI_RPC_SENDER_ERROR:PI_RPC_TRUNCATED_FRAME\n");
 });
 
 test("发送端拒绝缺少 LF 的尾帧", () => {
