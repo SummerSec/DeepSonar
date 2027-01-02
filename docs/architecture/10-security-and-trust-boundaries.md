@@ -106,13 +106,15 @@ Worker 自报地址不能指定控制面请求目标。调度器只接受与该�
 
 ## 沙箱主容器权限核验（#2069）
 
-[运行时适配器](../../packages/runtime-sandbox/src/opensandbox.ts)在冷创建后、[预热入池与移交](../../packages/runtime-sandbox/src/sandbox-pool.ts)时分别核验[宿主生效配置](../../packages/runtime-sandbox/src/opensandbox-security.ts)。请求参数、模板、来宾自述和 Engine 资源预检都不能代替这份回执。
+[运行时适配器](../../packages/runtime-sandbox/src/opensandbox.ts)在冷创建后、[预热入池与移交](../../packages/runtime-sandbox/src/sandbox-pool.ts)时分别核验[宿主生效配置](../../packages/runtime-sandbox/src/opensandbox-security.ts)。请求参数、模板、来宾自述和 Engine 资源预检都不能代替这份回执。核验随任务取消而中止。预热池和运行器都以宿主固定的后端为准，单次请求不得切换。上传和 PTY 探针也要先取得合规回执，缺证时不得写文件或以 PTY 往返恢复派发。
 
-- **本机 Docker**：按创建句柄读取运行中的 `sandbox-<id>`。要求 `Privileged=false`、`CapDrop=["ALL"]`、`CapAdd` 为空数组或 Docker 明示的 `null`。仅允许启用 `no-new-privileges`，拒绝任何额外安全选项，包括 `seccomp=unconfined`、`apparmor=unconfined`。AppArmor 只接受引擎默认值（空串或 `docker-default`）。Docker 通过引擎写 hosts，不请求隔离扩展，也不授予 `CAP_SYS_ADMIN`。
-- **Kubernetes/Kata**：由命名空间和 `opensandbox.io/id` 定位唯一 Pod，在准入后的 Pod 中核对唯一运行中的非 egress 主容器。沿用[模板](../../deploy/opensandbox/batchsandbox-template.yaml)的丢弃全部能力、禁止特权容器和 `allowPrivilegeEscalation=false`。仅此后端为 execd 指定 uid/gid 写 hosts 请求 `bootstrap.execd.isolation=enable`。按上游隔离契约，授权对象是**主沙箱容器**，不只限于 execd：可增加 `CAP_SYS_ADMIN`，并设 `seccomp/apparmor=unconfined`。因此只允许增加 `SYS_ADMIN`，容器或继承的 Pod 配置只接受默认值或 `Unconfined`。这是权限上限，不要求主动放宽更严配置。管理能力扩大内核攻击面，不能据模板推断与 Docker 具有相同的隔离强度。
-- **远端 Docker**：当前 [Worker 连接](../../apps/scheduler/src/domains/worker-nodes/multiplex-client.ts)没有远端 Engine 回执。SDK 的状态、网关可达性和调度机的同名容器均不能证明远端配置，故拒绝交付。
+两种后端的丢弃集合都必须包含 `ALL`。固定版本的 OpenSandbox 会合并网络策略追加的 `NET_ADMIN`、`NET_RAW`，Docker 还可能以 `CAP_` 前缀返回。只允许这些额外丢弃项，顺序不限。丢弃与新增能力分别核验，不得相互抵消。禁止共享宿主网络、PID 或 IPC 命名空间。
 
-身份不唯一、配置缺失、回执读取失败或越界时，记录 `runtime_contract` 诊断，拒绝注册和交付。仅按本次创建或独占移交的句柄清理，不按标签批量删除。错误只标明后端、检查项和清理失败标记，不回显命令、配置或凭据。清理未确认时不得据此推断资源已消失或重放创建。此检查覆盖交付时的后端配置，不证明内核策略持续执行，也不替代 D-10 的资源限额验证。
+- **本机 Docker**：按创建句柄读取运行中的 `sandbox-<id>`。Docker 与 Podman 的名称只允许相差一个前导斜杠。要求 `Privileged=false`、`CapAdd` 为空数组或 Docker 明示的 `null`。必须启用 `no-new-privileges`。除显式的 SELinux 默认受限类型 `label=type:container_t` 外拒绝其他选项，包括 `label=disable`、 `seccomp=unconfined`、`apparmor=unconfined`。AppArmor 只接受引擎默认值（空串或 `docker-default`）。`MaskedPaths`、`ReadonlyPaths` 可以使用引擎默认保护，不得显式清空。未经核实的自定义策略不能仅凭名称推断比默认策略更严。Docker 通过引擎写 hosts，不请求隔离扩展，也不授予 `CAP_SYS_ADMIN`。
+- **Kubernetes/Kata**：由命名空间和 `opensandbox.io/id` 定位唯一 Pod，要求 `runtimeClassName=kata-qemu`，不得取消 `/proc` 遮蔽。在准入后的 Pod 中核对唯一运行中的 `sandbox` 主容器和旧版 AppArmor 注解，拒绝临时容器。初始化容器也要显式丢弃全部能力、禁用提权，且不能使用主容器的隔离例外。沿用[模板](../../deploy/opensandbox/batchsandbox-template.yaml)的丢弃全部能力、禁止特权容器和 `allowPrivilegeEscalation=false`。仅此后端为 execd 指定 uid/gid 写 hosts 请求 `bootstrap.execd.isolation=enable`。按上游隔离契约，授权对象是**主沙箱容器**，不只限于 execd：可增加 `CAP_SYS_ADMIN`，并设 `seccomp/apparmor=unconfined`。因此只允许增加 `SYS_ADMIN`，容器或继承的 Pod 配置只接受默认值或 `Unconfined`。这是权限上限，不要求主动放宽更严配置。管理能力扩大内核攻击面，不能据模板推断与 Docker 具有相同的隔离强度。
+- **远端 Docker**：当前 [Worker 连接](../../apps/scheduler/src/domains/worker-nodes/multiplex-client.ts)没有远端 Engine 回执。SDK 的状态、网关可达性和调度机的同名容器均不能证明远端配置。领取、预留、补池和移交均排除这类节点，出站创建前再次检查。历史租约仍由原宿主结算。
+
+身份不唯一、配置缺失、回执读取失败或越界时，记录 `runtime_contract` 诊断，拒绝注册和交付。仅按本次创建或独占移交的句柄清理，不按标签批量删除。错误只标明后端、检查项和清理失败标记，不回显命令、配置或凭据。有属主销毁接口时以该接口的确认为准，否则以句柄终止回执为准。清理未确认时保留未知效果，冷创建仍按原宿主与已知句柄对账，禁止自动重放。此检查覆盖交付时的后端配置，不证明内核策略持续执行，也不替代 D-10 的资源限额验证。
 
 ## OpenSandbox SDK replay boundary (IR-001/003)
 

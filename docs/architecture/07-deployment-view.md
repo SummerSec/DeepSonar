@@ -108,7 +108,7 @@ OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契
 
 ## 远端 Worker 网关（IR-003 / #2036）
 
-执行面不共享 Docker 引擎。当前远端 SDK 不提供容器权限回执，即使网关检查通过也无法[交付业务沙箱](10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)。不要把调度机的 Docker 套接字开放给远端。控制面用 `DEEPSONAR_WORKER_GATEWAYS` 绑定节点 ID 和私网 IPv4；远端 `worker-join` 用 `DEEPSONAR_WORKER_GATEWAY_IPV4` 探测该地址。默认不授予远端网关能力。远端沙箱通过受管 DNS 访问预先部署的路径过滤代理，来宾复核解析与健康状态。控制面的 Docker 网关绑定仅用于本机。接入与撤回见[一键部署](../ONE_CLICK_DEPLOYMENT.md#40-远程执行面-worker-join415-p0)。
+执行面不共享 Docker 引擎。当前远端 SDK 不提供容器权限回执，即使网关检查通过也不计入[业务沙箱可用容量](10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)。不要把调度机的 Docker 套接字开放给远端。控制面用 `DEEPSONAR_WORKER_GATEWAYS` 绑定节点 ID 和私网 IPv4；远端 `worker-join` 用 `DEEPSONAR_WORKER_GATEWAY_IPV4` 探测该地址。默认不授予远端网关能力。远端沙箱通过受管 DNS 访问预先部署的路径过滤代理，来宾复核解析与健康状态。控制面的 Docker 网关绑定仅用于本机。接入与撤回见[一键部署](../ONE_CLICK_DEPLOYMENT.md#40-远程执行面-worker-join415-p0)。
 
 ## OpenSandbox 升级部署基线（IR-001 / IR-003）
 
